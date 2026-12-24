@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     if !pf::acquire_single_instance() {
         return Ok(());
     }
+    pf::init_app_identity();
     diagnostics::init();
     updater::cleanup_after_restart();
     let rt = tokio::runtime::Runtime::new()?;
@@ -52,6 +53,7 @@ fn main() -> anyhow::Result<()> {
             let initial = Settings::load_with_plugins(&initial_plugins);
             // 绿色版移动或升级后可能仍指向旧位置。尊重任务管理器中显式禁用的状态。
             let startup = pf::reconcile_autostart(initial.autostart);
+            let shortcuts = pf::reconcile_shortcuts();
             let start_hidden =
                 should_start_hidden(std::env::args().skip(1), initial.autostart_hidden);
             let system_fonts = init(&initial, cx);
@@ -83,6 +85,7 @@ fn main() -> anyhow::Result<()> {
                     system_fonts,
                 );
                 hub.autostart_status = startup;
+                hub.shortcuts_status = shortcuts;
                 hub
             });
 
@@ -318,7 +321,10 @@ async fn run(
                     should_quit = true;
                 }
                 UiEvent::Tray(TrayAction::ShowSettings) => {
-                    hub.update(cx, |h, _| h.refresh_autostart());
+                    hub.update(cx, |h, _| {
+                        h.refresh_autostart();
+                        h.refresh_shortcuts();
+                    });
                     if let Err(err) = main.update(cx, |_, w, cx| {
                         view.update(cx, |v, cx| {
                             v.set_window_visible(true);

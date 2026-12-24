@@ -1927,6 +1927,20 @@ impl Render for PickView {
                         rc.reduce,
                     ))
                     .child(qoder_shimmer_text("pick-hd-jev", "智能优选中", ui, cx))
+            } else if model.jev == JevStatus::LowConfidence {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui.s(5.0))
+                    .min_h(ui.ctrl_h(24.0, 11.5))
+                    .px(ui.s(9.0))
+                    .rounded_full()
+                    .bg(ui.role("warning-bg"))
+                    .text_size(ui.fs(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui.role("warning"))
+                    .child(icon("sparkles").size(ui.s(13.0)))
+                    .child("分歧较大，已标推荐")
             } else if model.jev == JevStatus::Failed {
                 div()
                     .flex()

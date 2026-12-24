@@ -2,13 +2,13 @@
 ; Invoked via scripts/build-single-exe.ps1 -BuildInstaller
 
 #ifndef AppVersion
-  #define AppVersion "0.1.8"
+  #define AppVersion "0.1.9"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.8.0"
+  #define AppNumericVersion "0.1.9.0"
 #endif
 #ifndef AppExePath
-  #define AppExePath "..\dist\OddlyVoice-0.1.8-win-x64.exe"
+  #define AppExePath "..\dist\OddlyVoice-0.1.9-win-x64.exe"
 #endif
 #ifndef AppIconPath
   #define AppIconPath "..\assets\icons\app.ico"
@@ -17,7 +17,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "OddlyVoice-0.1.8-win-x64-setup"
+  #define OutputBaseFilename "OddlyVoice-0.1.9-win-x64-setup"
 #endif
 #ifndef ArchAllowed
   #define ArchAllowed "x64"
@@ -62,15 +62,16 @@ VersionInfoProductVersion={#AppVersion}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
+Name: "startmenuicon"; Description: "Add to &Start Menu (searchable via Windows Start)"; GroupDescription: "Shortcuts:"
 Name: "autostart"; Description: "Launch OddlyVoice at Windows startup (hidden in system tray)"; GroupDescription: "Startup:"
 
 [Files]
 Source: "{#AppExePath}"; DestDir: "{app}"; DestName: "OddlyVoice.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\OddlyVoice"; Filename: "{app}\OddlyVoice.exe"
-Name: "{autodesktop}\OddlyVoice"; Filename: "{app}\OddlyVoice.exe"; Tasks: desktopicon
+Name: "{autoprograms}\OddlyVoice"; Filename: "{app}\OddlyVoice.exe"; Comment: "OddlyVoice - Voice Input"; AppUserModelID: "OddlyLabs.OddlyVoice"; Tasks: startmenuicon
+Name: "{autodesktop}\OddlyVoice"; Filename: "{app}\OddlyVoice.exe"; Comment: "OddlyVoice - Voice Input"; AppUserModelID: "OddlyLabs.OddlyVoice"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OddlyVoice"; ValueData: """{app}\OddlyVoice.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: autostart
@@ -78,7 +79,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\OddlyVoice.exe"; Description: "Launch OddlyVoice"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: "/select,""{autoprograms}\OddlyVoice.lnk"""; Description: "Open Start Menu shortcut location to pin OddlyVoice to Start (right-click -> Pin to Start)"; Flags: nowait postinstall unchecked skipifsilent; Tasks: startmenuicon
 
 [UninstallDelete]
 Type: files; Name: "{app}\OddlyVoice.exe.old"
 Type: files; Name: "{app}\OddlyVoice.exe.new"
+Type: files; Name: "{autodesktop}\OddlyVoice.lnk"
+Type: files; Name: "{autoprograms}\OddlyVoice.lnk"

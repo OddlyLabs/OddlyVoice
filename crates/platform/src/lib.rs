@@ -16,16 +16,49 @@ use mac as imp;
 pub use imp::{
     FrontApp, acquire_single_instance, autostart_status, caret, caret_fast,
     configure_overlay_window, copy_to_clipboard, cursor_monitor_work_area, cursor_pos, front_app,
-    has_input_target, hide_window, inject_key, inject_key_tap, invalidate_window,
-    hooks_ready, monitor_work_area_for_point, open_folder, open_url, paste_checked, pick_plugin_file,
-    pick_plugin_files, position_window, protect_secret, reconcile_autostart,
-    release_single_instance, secure_input, set_autostart_checked, set_mouse_click_listener,
-    set_mouse_click_watch, set_mouse_hook_needed, show_window, start_hook, stop_hook,
-    unprotect_secret, volume_duck, volume_restore, volume_restore_sync,
+    has_input_target, hide_window, hooks_ready, init_app_identity, inject_key, inject_key_tap,
+    invalidate_window, monitor_work_area_for_point, open_folder, open_url, paste_checked,
+    pick_plugin_file, pick_plugin_files, position_window, protect_secret, reconcile_autostart,
+    reconcile_shortcuts, release_single_instance, reveal_start_menu_shortcut, secure_input,
+    set_autostart_checked, set_desktop_shortcut, set_mouse_click_listener, set_mouse_click_watch,
+    set_mouse_hook_needed, set_start_menu_shortcut, shortcuts_status, show_window, start_hook,
+    stop_hook, unprotect_secret, volume_duck, volume_restore, volume_restore_sync,
 };
+
+/// Windows AppUserModelID（统一进程、开始菜单与桌面快捷方式身份，避免任务栏图标重复）
+pub const APP_USER_MODEL_ID: &str = "OddlyLabs.OddlyVoice";
 
 /// 开机自启时附加给可执行文件的启动参数，用于识别由系统登录触发的启动。
 pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// 桌面 / 开始菜单快捷方式的实时状态
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutState {
+    /// 快捷方式已存在且指向当前程序
+    Active,
+    /// 快捷方式已存在但指向其他路径（如便携版移动目录或另一安装位置）
+    Stale(std::path::PathBuf),
+    /// 尚未创建
+    Missing,
+}
+
+/// 桌面与开始菜单快捷方式汇总状态
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutsStatus {
+    pub supported: bool,
+    pub desktop: Result<ShortcutState, String>,
+    pub start_menu: Result<ShortcutState, String>,
+}
+
+impl ShortcutsStatus {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            desktop: Ok(ShortcutState::Missing),
+            start_menu: Ok(ShortcutState::Missing),
+        }
+    }
+}
 
 pub fn autostart_enabled() -> bool {
     autostart_status().unwrap_or(false)

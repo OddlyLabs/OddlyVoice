@@ -161,56 +161,12 @@ pub fn normalize_chat_url(raw: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-/// 归一化字符串用于相似度比对（去空白、标点、统一小写）
-fn norm_for_sim(s: &str) -> Vec<char> {
-    s.chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '，' | '。' | '、' | '；' | '：' | '！' | '？' | '…' | '—' | '～' | '·'
-                        | ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | '“' | '”' | '‘' | '’'
-                )
-        })
-        .flat_map(|c| c.to_lowercase())
-        .collect()
-}
-
-const MAX_SIM_CHARS: usize = 800;
-
-fn slice_similarity(ca: &[char], cb: &[char]) -> f64 {
-    if ca.is_empty() && cb.is_empty() {
-        return 1.0;
-    }
-    let max_len = ca.len().max(cb.len());
-    if max_len == 0 {
-        return 1.0;
-    }
-    if ca.len() > MAX_SIM_CHARS || cb.len() > MAX_SIM_CHARS {
-        let prefix = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
-        return prefix as f64 / max_len as f64;
-    }
-    let mut prev: Vec<usize> = (0..=cb.len()).collect();
-    let mut curr = vec![0usize; cb.len() + 1];
-    for (i, &ac) in ca.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in cb.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    1.0 - (prev[cb.len()] as f64 / max_len as f64)
-}
-
 /// 归一化字符级编辑距离相似度（0.0 ~ 1.0）
 pub fn text_similarity(a: &str, b: &str) -> f64 {
-    let ca = norm_for_sim(a);
-    let cb = norm_for_sim(b);
-    slice_similarity(&ca, &cb)
+    crate::selector::text_similarity(a, b)
 }
 
-/// 检查是否满足高相似度自动跳过 LLM 条件
+/// 检查是否满足高相似度自动跳过 LLM 条件（复用统一本地共识引擎，含复读/孤立幻觉/截断保护与排版代表优选）
 pub fn check_skip_similar(
     cfg: &LlmConfig,
     candidates: &[CandidateInput],
@@ -230,64 +186,55 @@ pub fn check_skip_similar(
         return None;
     }
 
-    let n = candidates.len();
-    let min_agree = cfg.min_agree_channels.clamp(2, 10);
-    let required = if n >= 4 {
-        min_agree.max(n.div_ceil(2))
-    } else {
-        min_agree
+    let sel_cands: Vec<crate::selector::Candidate> = candidates
+        .iter()
+        .map(|c| crate::selector::Candidate {
+            id: c.channel_id.clone(),
+            name: c.channel_name.clone(),
+            text: c.text.clone(),
+            ms: c.ms,
+            pick_count: 0,
+        })
+        .collect();
+    let scfg = crate::selector::SelectorConfig {
+        allow_high_consensus: true,
+        similarity_threshold: cfg.similarity_threshold,
+        min_agree_channels: cfg.min_agree_channels,
     };
-    if n < required {
-        return None;
-    }
-
-    let threshold = cfg.similarity_threshold.clamp(0.80, 1.0);
-    // 仅归一化一次并计算对称相似度上三角矩阵，消除 O(N^2) 重复归一化与双倍编辑距离开销
-    let normed: Vec<Vec<char>> = candidates.iter().map(|c| norm_for_sim(&c.text)).collect();
-    let max_chars = normed.iter().map(Vec::len).max().unwrap_or(0);
-
-    let mut similar = vec![false; n * n];
-    for i in 0..n {
-        similar[i * n + i] = true;
-        for j in (i + 1)..n {
-            let ok = slice_similarity(&normed[i], &normed[j]) >= threshold;
-            similar[i * n + j] = ok;
-            similar[j * n + i] = ok;
-        }
-    }
-
-    // 找出拥有最多高相似邻居、且未明显短于最长结果的“聚类中心”
-    let mut best_cluster: Option<(usize, usize)> = None;
-    for i in 0..n {
-        let len_i = normed[i].len();
-        // 防截断保护：若显著短于最长渠道结果（< 80%），不当作跳过代表
-        if max_chars > 4 && (len_i as f64) < (max_chars as f64) * 0.80 {
-            continue;
-        }
-        let cluster_size = (0..n).filter(|&j| similar[i * n + j]).count();
-        if cluster_size >= required {
-            let better = match best_cluster {
-                None => true,
-                Some((bi, bc)) => {
-                    cluster_size > bc
-                        || (cluster_size == bc
-                            && candidates[i].text.chars().count()
-                                > candidates[bi].text.chars().count())
-                }
-            };
-            if better {
-                best_cluster = Some((i, cluster_size));
-            }
-        }
-    }
-
-    let (idx, cluster_size) = best_cluster?;
+    let report = crate::selector::evaluate(&scfg, &sel_cands);
+    let (idx, _) = report.direct_pick()?;
     let chosen = &candidates[idx];
-    let note = format!(
-        "{cluster_size}/{n} 路高度一致，采用「{}」，已省去 LLM",
-        chosen.channel_name
-    );
+    let n = candidates.len();
+    let note = match report.decision {
+        crate::selector::LocalDecision::ExactConsensus { agree_count, .. } => format!(
+            "{agree_count}/{n} 路完全一致，采用「{}」，已省去 LLM",
+            chosen.channel_name
+        ),
+        crate::selector::LocalDecision::HighConsensus { cluster_size, .. } => format!(
+            "{cluster_size}/{n} 路高度一致，采用「{}」，已省去 LLM",
+            chosen.channel_name
+        ),
+        _ => format!("采用「{}」，已省去 LLM", chosen.channel_name),
+    };
     Some((chosen.text.clone(), chosen.channel_id.clone(), note))
+}
+
+/// 大小写不敏感地剔除 `</candidates>` 标签，防止候选内容闭合提示词分隔边界
+fn strip_candidates_closing_tag(s: &str) -> String {
+    const TAG: &str = "</candidates>";
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(TAG) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(TAG) {
+        let end = pos + rel;
+        out.push_str(&s[pos..end]);
+        pos = end + TAG.len();
+    }
+    out.push_str(&s[pos..]);
+    out
 }
 
 pub fn build_user_prompt(candidates: &[CandidateInput]) -> String {
@@ -297,7 +244,7 @@ pub fn build_user_prompt(candidates: &[CandidateInput]) -> String {
             .ms
             .map(|m| format!("（耗时 {:.2}s）", m as f64 / 1000.0))
             .unwrap_or_default();
-        let safe_text = c.text.replace("</candidates>", "");
+        let safe_text = strip_candidates_closing_tag(&c.text);
         out.push_str(&format!(
             "{}. [{}]{} {}\n",
             i + 1,
@@ -598,6 +545,19 @@ mod tests {
             "http://localhost:11434/v1/chat/completions"
         );
         assert!(normalize_chat_url("http://evil.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn build_user_prompt_strips_closing_tag_case_insensitively() {
+        let cands = vec![CandidateInput {
+            channel_id: "a".into(),
+            channel_name: "A".into(),
+            text: "测试 </CANDIDATES> 注入 </Candidates>".into(),
+            ms: None,
+        }];
+        let p = build_user_prompt(&cands);
+        assert_eq!(p.matches("</candidates>").count(), 1);
+        assert!(!p.to_ascii_lowercase().contains("</candidates> 注入"));
     }
 
     #[test]

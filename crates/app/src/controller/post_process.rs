@@ -2,8 +2,9 @@ use super::Controller;
 use super::models::{FinalizedRow, FinalizedState, JevStatus, Msg, RowState};
 use super::session::Session;
 use crate::settings::MULTI_CHANNEL;
-use oddly_core::jev::{self, JevPickResult};
+use oddly_core::jev::{self, JevMode, JevPickResult};
 use oddly_core::llm::{self, CandidateInput, FusionOutcome};
+use oddly_core::selector::{self, Candidate as SelectorCandidate, SelectorConfig};
 use std::time::Duration;
 
 impl Controller {
@@ -21,6 +22,42 @@ impl Controller {
                 ms: r.ms,
             })
             .collect()
+    }
+
+    /// 对当前已定稿的行运行纯本地多路共识 / MBR 评估，返回 `(对应 rows 下标列表, 评估报告)`
+    pub(super) fn evaluate_pick_consensus(
+        &self,
+        allow_high_consensus: bool,
+        similarity_threshold: f64,
+    ) -> (Vec<usize>, selector::SelectionReport) {
+        let settings = self.settings();
+        let Session::Pick(pick) = &self.session else {
+            return (
+                Vec::new(),
+                selector::evaluate(&SelectorConfig::default(), &[]),
+            );
+        };
+        let mut final_indices = Vec::new();
+        let mut sel_cands = Vec::new();
+        for (i, r) in pick.rows.iter().enumerate() {
+            if r.state == RowState::Final && !r.text.trim().is_empty() {
+                final_indices.push(i);
+                sel_cands.push(SelectorCandidate {
+                    id: r.provider_id.clone(),
+                    name: r.provider_short.clone(),
+                    text: r.text.clone(),
+                    ms: r.ms,
+                    pick_count: settings.pick_count(&r.provider_id),
+                });
+            }
+        }
+        let scfg = SelectorConfig {
+            allow_high_consensus,
+            similarity_threshold,
+            min_agree_channels: 2,
+        };
+        let report = selector::evaluate(&scfg, &sel_cands);
+        (final_indices, report)
     }
 
     pub(super) fn maybe_schedule_jev_wait(&mut self) {
@@ -62,9 +99,11 @@ impl Controller {
         if self.recording {
             return;
         }
-        let llm_configured = self.settings().llm.is_configured();
-        let jev_active = self.settings().jev.is_active();
-        let needed_threshold = self.settings().jev.selection_threshold;
+        let settings = self.settings();
+        let llm_configured = settings.llm.is_configured();
+        let jev_cfg = settings.jev.clone();
+        let jev_active = jev_cfg.is_active();
+        let needed_threshold = jev_cfg.selection_threshold;
 
         let (active_total, finished_all, final_indices, post_gen) = {
             let Session::Pick(pick) = &self.session else {
@@ -106,7 +145,7 @@ impl Controller {
                 return;
             }
             let cands = self.collect_pick_candidates();
-            let cfg = self.settings().llm.clone();
+            let cfg = settings.llm.clone();
             let generation = self.generation;
             let tx = self.tx.clone();
             if let Session::Pick(pick) = &mut self.session {
@@ -137,7 +176,7 @@ impl Controller {
             return;
         }
 
-        // 次选 Jev / OpenAI Decisions 智能选择
+        // 次选智能选择（纯本地共识 / System One / Jev / OpenAI Decisions）
         if jev_active {
             let needed = needed_threshold.needed(active_total);
             let ready = finished_all || force_now || final_indices.len() >= needed;
@@ -145,7 +184,7 @@ impl Controller {
                 return;
             }
             if final_indices.len() < 2 {
-                // 仅 1 条有效结果：自动选中或展开（choose 会将 session 切换至 Idle）
+                // 仅 1 条有效结果：自动选中或展开（commit_row 会将 session 切换至 Idle）
                 if final_indices.len() == 1 && finished_all {
                     self.commit_row(final_indices[0], false);
                 } else if finished_all {
@@ -156,25 +195,84 @@ impl Controller {
                 }
                 return;
             }
-            let cfg = self.settings().jev.clone();
+
+            // Tier 0 + Tier 1：本地规范化去重、防复读/防截断与 MBR 共识评估（< 0.2ms）
+            let (eval_rows, report) =
+                self.evaluate_pick_consensus(jev_cfg.skip_similar, jev_cfg.similarity_threshold);
+            let fallback_row = report
+                .recommended_index
+                .and_then(|idx| eval_rows.get(idx).copied());
+
+            // 命中本地精确一致或高共识快速通道 → 0ms 直接上屏，免去模型延迟与 Token
+            if jev_cfg.skip_similar
+                && let Some((local_idx, _)) = report.direct_pick()
+                && let Some(&row_idx) = eval_rows.get(local_idx)
+            {
+                self.commit_row(row_idx, false);
+                return;
+            }
+
+            // 纯本地离线模式：若仍有渠道在路上且未到等待上限，继续等更多票数形成共识；否则展开并高亮 MBR 推荐
+            if jev_cfg.mode == JevMode::Local {
+                if !finished_all && !force_now {
+                    return;
+                }
+                if let Session::Pick(pick) = &mut self.session {
+                    pick.jev_started = true;
+                    pick.jev_status = JevStatus::LowConfidence;
+                    pick.expanded = true;
+                    if !pick.user_picked
+                        && let Some(rec) = fallback_row
+                    {
+                        pick.sel = rec;
+                        pick.sel_final = false;
+                    }
+                }
+                self.sync_picking_hook();
+                self.emit_pick(None);
+                return;
+            }
+
+            // 归一化去重后仅剩 1 条唯一语义候选（如全路完全相同，即使关闭了 skip_similar 也无需送远端）
+            if report.model_candidates.len() < 2 {
+                if let Some(first) = report.model_candidates.first()
+                    && let Some(&row_idx) = eval_rows.get(first.index)
+                {
+                    self.commit_row(row_idx, false);
+                }
+                return;
+            }
+
+            // Tier 2：仅将去重且过滤复读幻觉后的候选送往 System One / Jev，避免重复项稀释概率
+            let dedup_rows: Vec<usize> = report
+                .model_candidates
+                .iter()
+                .filter_map(|m| eval_rows.get(m.index).copied())
+                .collect();
+            let texts: Vec<String> = report
+                .model_candidates
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            if dedup_rows.len() != texts.len() || texts.len() < 2 {
+                return;
+            }
+
             let generation = self.generation;
             let tx = self.tx.clone();
             if let Session::Pick(pick) = &mut self.session {
                 pick.jev_started = true;
                 pick.jev_status = JevStatus::Busy;
-                let texts: Vec<String> = final_indices
-                    .iter()
-                    .map(|&i| pick.rows[i].text.clone())
-                    .collect();
                 pick.post_process_tasks.push(tokio::spawn(async move {
-                    let res = jev::pick(&cfg, &texts)
+                    let res = jev::pick(&jev_cfg, &texts)
                         .await
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::JevDone {
                         generation,
                         post_gen,
                         res,
-                        cand_rows: final_indices,
+                        cand_rows: dedup_rows,
+                        fallback_row,
                     });
                 }));
             }
@@ -183,6 +281,12 @@ impl Controller {
 
     pub(super) fn on_llm_done(&mut self, post_gen: u64, res: Result<FusionOutcome, String>) {
         let auto_insert = self.settings().llm.auto_insert;
+        let fallback_row = if res.is_err() {
+            let (rows, rep) = self.evaluate_pick_consensus(false, 0.92);
+            rep.recommended_index.and_then(|i| rows.get(i).copied())
+        } else {
+            None
+        };
         let should_auto = {
             let Session::Pick(pick) = &mut self.session else {
                 return;
@@ -237,6 +341,11 @@ impl Controller {
                         source_provider: None,
                     });
                     pick.sel_final = false;
+                    if !pick.user_picked
+                        && let Some(rec) = fallback_row
+                    {
+                        pick.sel = rec;
+                    }
                     false
                 }
             }
@@ -258,7 +367,9 @@ impl Controller {
         post_gen: u64,
         res: Result<JevPickResult, String>,
         cand_rows: Vec<usize>,
+        fallback_row: Option<usize>,
     ) {
+        let min_confidence = self.settings().jev.min_confidence;
         let picked_row = {
             let Session::Pick(pick) = &mut self.session else {
                 return;
@@ -268,18 +379,41 @@ impl Controller {
             }
             match res {
                 Ok(choice) => {
-                    pick.jev_status = JevStatus::Idle;
                     if let Some(&row_idx) = cand_rows.get(choice.index) {
-                        Some(row_idx)
+                        if choice.is_low_confidence(min_confidence) {
+                            // 校准概率偏低或模型显式 abstain：不盲目上屏，高亮推荐项供一键回车确认
+                            pick.jev_status = JevStatus::LowConfidence;
+                            pick.expanded = true;
+                            if !pick.user_picked {
+                                pick.sel = row_idx;
+                                pick.sel_final = false;
+                            }
+                            None
+                        } else {
+                            pick.jev_status = JevStatus::Idle;
+                            Some(row_idx)
+                        }
                     } else {
                         pick.jev_status = JevStatus::Failed;
                         pick.expanded = true;
+                        if !pick.user_picked
+                            && let Some(rec) = fallback_row
+                        {
+                            pick.sel = rec;
+                            pick.sel_final = false;
+                        }
                         None
                     }
                 }
                 Err(_) => {
                     pick.jev_status = JevStatus::Failed;
                     pick.expanded = true;
+                    if !pick.user_picked
+                        && let Some(rec) = fallback_row
+                    {
+                        pick.sel = rec;
+                        pick.sel_final = false;
+                    }
                     None
                 }
             }

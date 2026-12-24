@@ -78,6 +78,7 @@ pub struct AppHub {
 
     pub snapshot_settings: Settings,
     pub autostart_status: Result<bool, String>,
+    pub shortcuts_status: pf::ShortcutsStatus,
     pub paused: bool,
     pub hooks_ready: bool,
     pub draft_active: bool,
@@ -141,6 +142,7 @@ impl AppHub {
             tray,
             last_multi_candidates,
             autostart_status: Ok(snapshot_settings.autostart),
+            shortcuts_status: pf::shortcuts_status(),
             snapshot_settings,
             paused: false,
             hooks_ready: true,
@@ -199,6 +201,60 @@ impl AppHub {
 
     pub fn refresh_autostart(&mut self) {
         self.autostart_status = pf::autostart_status();
+    }
+
+    pub fn refresh_shortcuts(&mut self) {
+        self.shortcuts_status = pf::shortcuts_status();
+    }
+
+    pub fn change_desktop_shortcut(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let result = pf::set_desktop_shortcut(enable);
+        self.refresh_shortcuts();
+        match result {
+            Ok(()) => {
+                let msg = if enable {
+                    "已创建桌面快捷方式"
+                } else {
+                    "已移除桌面快捷方式"
+                };
+                self.emit_notice(msg.into());
+            }
+            Err(e) => self.emit_notice(e),
+        }
+        cx.emit(HubChanged::Settings);
+        cx.notify();
+    }
+
+    pub fn change_start_menu_shortcut(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let result = pf::set_start_menu_shortcut(enable);
+        self.refresh_shortcuts();
+        match result {
+            Ok(()) => {
+                let msg = if enable {
+                    "已添加到开始菜单，按 Win 键搜索 OddlyVoice 即可打开"
+                } else {
+                    "已从开始菜单移除"
+                };
+                self.emit_notice(msg.into());
+            }
+            Err(e) => self.emit_notice(e),
+        }
+        cx.emit(HubChanged::Settings);
+        cx.notify();
+    }
+
+    pub fn pin_to_start_menu(&mut self, cx: &mut Context<Self>) {
+        let result = pf::reveal_start_menu_shortcut();
+        self.refresh_shortcuts();
+        match result {
+            Ok(()) => self.emit_notice(
+                "已在资源管理器选中开始菜单快捷方式：右键 OddlyVoice →「固定到“开始”屏幕」即可完成固定"
+                    .into(),
+            ),
+            Err(e) => self.emit_notice(e),
+        }
+        cx.emit(HubChanged::Settings);
+        cx.notify();
     }
 
     pub fn change_autostart(&mut self, enable: bool, cx: &mut Context<Self>) {

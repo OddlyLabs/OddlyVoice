@@ -580,6 +580,16 @@ impl Settings {
         };
         self.llm.min_agree_channels = self.llm.min_agree_channels.clamp(2, 3);
         self.jev.selection_wait_ms = self.jev.selection_wait_ms.clamp(500, 5000);
+        self.jev.similarity_threshold = if self.jev.similarity_threshold.is_finite() {
+            self.jev.similarity_threshold.clamp(0.80, 1.0)
+        } else {
+            0.92
+        };
+        self.jev.min_confidence = if self.jev.min_confidence.is_finite() {
+            self.jev.min_confidence.clamp(0.0, 0.95)
+        } else {
+            0.55
+        };
 
         // 过滤多渠道列表，仅保留已存在的插件且去重
         let mut multi = Vec::new();

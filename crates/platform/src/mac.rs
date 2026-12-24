@@ -69,6 +69,22 @@ pub fn reconcile_autostart(_requested: bool) -> Result<bool, String> {
 pub fn set_autostart_checked(_enable: bool) -> Result<(), String> {
     Err("当前平台尚不支持开机自启".into())
 }
+pub fn init_app_identity() {}
+pub fn shortcuts_status() -> crate::ShortcutsStatus {
+    crate::ShortcutsStatus::unsupported()
+}
+pub fn reconcile_shortcuts() -> crate::ShortcutsStatus {
+    crate::ShortcutsStatus::unsupported()
+}
+pub fn set_desktop_shortcut(_enable: bool) -> Result<(), String> {
+    Err("当前平台尚不支持管理桌面快捷方式".into())
+}
+pub fn set_start_menu_shortcut(_enable: bool) -> Result<(), String> {
+    Err("当前平台尚不支持管理开始菜单快捷方式".into())
+}
+pub fn reveal_start_menu_shortcut() -> Result<(), String> {
+    Err("当前平台尚不支持固定到开始菜单".into())
+}
 pub fn acquire_single_instance() -> bool {
     true
 }

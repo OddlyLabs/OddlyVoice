@@ -804,7 +804,10 @@ impl SettingsView {
             self.suspend(cx);
         }
         if self.page() == General {
-            self.hub.update(cx, |hub, _| hub.refresh_autostart());
+            self.hub.update(cx, |hub, _| {
+                hub.refresh_autostart();
+                hub.refresh_shortcuts();
+            });
         }
         let reduce = cx.reduce_motion();
         if let Some(next_space) = space {

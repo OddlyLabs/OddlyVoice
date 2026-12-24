@@ -1,5 +1,6 @@
 use super::{section, setting, title};
 use crate::ui::settings::*;
+use oddly_platform as pf;
 
 impl SettingsView {
     pub(in crate::ui::settings) fn general(
@@ -21,7 +22,7 @@ impl SettingsView {
             "light" => "浅色",
             _ => "跟随系统",
         };
-        column()
+        let mut body = column()
             .gap(ui.s(10.))
             .pt(ui.s(14.))
             .child(title(ui, "常规与输入"))
@@ -64,8 +65,91 @@ impl SettingsView {
                 "开机自启时静默驻留系统托盘，不自动弹出主窗口。",
                 s.autostart_hidden,
                 |s, on| s.autostart_hidden = on,
-            ))
-            .child(section(ui, "输入行为"))
+            ));
+
+        if hub.shortcuts_status.supported {
+            let desktop_active = matches!(
+                hub.shortcuts_status.desktop,
+                Ok(pf::ShortcutState::Active)
+            );
+            let desktop_hint = match &hub.shortcuts_status.desktop {
+                Ok(pf::ShortcutState::Active) => "已在桌面创建快捷方式，双击图标即可打开 OddlyVoice。",
+                Ok(pf::ShortcutState::Stale(_)) => {
+                    "桌面快捷方式未指向当前程序，打开开关可更新为当前路径。"
+                }
+                Ok(pf::ShortcutState::Missing) => {
+                    "在桌面创建 OddlyVoice 快捷方式，方便随时找到并打开（单文件便携版同样适用）。"
+                }
+                Err(reason) => reason.as_str(),
+            };
+            let start_menu_active = matches!(
+                hub.shortcuts_status.start_menu,
+                Ok(pf::ShortcutState::Active)
+            );
+            let start_menu_hint = match &hub.shortcuts_status.start_menu {
+                Ok(pf::ShortcutState::Active) => {
+                    "已添加到「开始菜单 → 所有应用」，按 Win 键搜索 OddlyVoice 即可打开；点「固定到开始菜单」可在资源管理器选中并右键固定。"
+                }
+                Ok(pf::ShortcutState::Stale(_)) => {
+                    "开始菜单快捷方式未指向当前程序，打开开关可更新为当前路径。"
+                }
+                Ok(pf::ShortcutState::Missing) => {
+                    "添加到「开始菜单 → 所有应用」，支持 Win 键搜索；点「固定到开始菜单」可快速定位并右键固定到开始屏幕。"
+                }
+                Err(reason) => reason.as_str(),
+            };
+            let desktop_state = self.hub.clone();
+            let start_menu_state = self.hub.clone();
+            body = body
+                .child(section(ui, "桌面与开始菜单"))
+                .child(setting(
+                    ui,
+                    "桌面快捷方式",
+                    desktop_hint.to_string(),
+                    ui.switch(
+                        "桌面快捷方式",
+                        "桌面快捷方式",
+                        SwitchSize::Medium,
+                        desktop_active,
+                    )
+                    .on_change(move |checked, _, _, cx| {
+                        desktop_state
+                            .update(cx, |hub, cx| hub.change_desktop_shortcut(checked, cx))
+                    }),
+                ))
+                .child(setting(
+                    ui,
+                    "开始菜单入口",
+                    start_menu_hint.to_string(),
+                    row()
+                        .gap(ui.s(8.))
+                        .items_center()
+                        .child(
+                            ui.button("pin-start-menu", Variant::Outline, Size::Small)
+                                .h(ui.ctrl_h(28., 13.))
+                                .rounded(ui.s(8.))
+                                .child("固定到开始菜单")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.hub.update(cx, |h, cx| h.pin_to_start_menu(cx))
+                                })),
+                        )
+                        .child(
+                            ui.switch(
+                                "开始菜单入口",
+                                "开始菜单入口",
+                                SwitchSize::Medium,
+                                start_menu_active,
+                            )
+                            .on_change(move |checked, _, _, cx| {
+                                start_menu_state.update(cx, |hub, cx| {
+                                    hub.change_start_menu_shortcut(checked, cx)
+                                })
+                            }),
+                        ),
+                ));
+        }
+
+        body.child(section(ui, "输入行为"))
             .child(self.switch(
                 ui,
                 "边说边输入",

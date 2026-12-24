@@ -1,6 +1,10 @@
 use super::pages::{note, section, setting, title};
 use super::*;
-use oddly_core::{jev::JevMode, llm, util::validate_https_or_loopback_url};
+use oddly_core::{
+    jev::{JevMode, SelectionThreshold},
+    llm,
+    util::validate_https_or_loopback_url,
+};
 
 pub(super) struct Fields {
     url: Entity<InputState>,
@@ -10,6 +14,7 @@ pub(super) struct Fields {
     jev_key: Entity<InputState>,
     jev_url: Entity<InputState>,
     jev_model: Entity<InputState>,
+    jev_pool: Entity<TextareaState>,
     preview: bool,
 }
 
@@ -27,9 +32,19 @@ impl Fields {
             url: field(&s.llm.base_url, "服务地址", false),
             key: field(&s.llm.api_key, "API Key", true),
             model: field(&s.llm.model, "模型名称", false),
-            jev_key: field(&s.jev.key, "API Key", true),
-            jev_url: field(&s.jev.endpoint, "默认地址", false),
-            jev_model: field(&s.jev.model, "默认模型", false),
+            jev_key: field(&s.jev.key, "云端 API Key（本机开源引擎可留空）", true),
+            jev_url: field(
+                &s.jev.endpoint,
+                "https://api.typesafe.ai 或 http://127.0.0.1:11434",
+                false,
+            ),
+            jev_model: field(&s.jev.model, "留空默认 jev-latest（或本机模型名）", false),
+            jev_pool: cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .default_value(s.jev.pool.clone())
+                    .rows(3)
+                    .placeholder("每行一条：alias|key|endpoint（本机回环地址 key 可留空）")
+            }),
             prompt: cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .default_value(s.llm.system_prompt.clone())
@@ -49,6 +64,7 @@ impl Fields {
         s.jev.endpoint = value(&self.jev_url);
         s.jev.model = value(&self.jev_model);
         s.jev.key = value(&self.jev_key);
+        s.jev.pool = self.jev_pool.read(cx).value().to_string();
     }
 
     #[allow(dead_code)]
@@ -67,6 +83,20 @@ impl Fields {
             .update(cx, |f, cx| f.set_value(s.jev.endpoint.clone(), w, cx));
         self.jev_model
             .update(cx, |f, cx| f.set_value(s.jev.model.clone(), w, cx));
+        self.jev_pool
+            .update(cx, |f, cx| f.set_value(s.jev.pool.clone(), w, cx));
+    }
+}
+
+fn confidence_tier(min_confidence: f64) -> u8 {
+    if min_confidence <= 0.01 {
+        0
+    } else if min_confidence < 0.50 {
+        45
+    } else if min_confidence < 0.63 {
+        55
+    } else {
+        70
     }
 }
 
@@ -234,37 +264,152 @@ impl SettingsView {
 
         let mut jev_card = ui.card().p(ui.s(16.)).gap(ui.s(12.)).child(setting(
             ui,
-            "选择服务",
-            "只挑选已有结果，保留原文不改写。",
+            "自动优选模式",
+            "只挑选已有渠道原文不改写；兼容本地共识、TypeSafe Jev 及 Ollaya / Ollama / laya.cpp / sys1 等开源 System One 引擎。",
             self.choose(
                 ui,
                 "jev-mode",
                 match s.jev.mode {
                     JevMode::Off => "关闭",
-                    JevMode::Official => "Jev",
-                    JevMode::Yce => "自定义池",
+                    JevMode::Local => "本地共识（离线）",
+                    JevMode::Official => "System One（Jev / 本机引擎）",
+                    JevMode::Yce => "多节点池（YCE）",
                 },
                 s.jev.mode,
                 vec![
                     (JevMode::Off, "关闭".into()),
-                    (JevMode::Official, "Jev".into()),
+                    (JevMode::Local, "本地共识（离线）".into()),
+                    (JevMode::Official, "System One（Jev / 本机引擎）".into()),
+                    (JevMode::Yce, "多节点池（YCE）".into()),
                 ],
                 |s, v| s.jev.mode = v,
             ),
         ));
-        if s.jev.mode == JevMode::Official {
+        if s.jev.mode == JevMode::Local {
             jev_card = jev_card
                 .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
-                .child(field("jev-key", &fields.jev_key, "API Key"))
+                .child(note(
+                    ui,
+                    "完全离线零延迟：多路一致或高共识时 0ms 自动上屏（含防复读与防截断保护）；出现实质分歧时自动展开面板并高亮推荐项。",
+                ));
+        } else if s.jev.mode == JevMode::Official {
+            jev_card = jev_card
+                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
                 .child(field("jev-url", &fields.jev_url, "服务地址"))
+                .child(field("jev-key", &fields.jev_key, "API Key"))
                 .child(field("jev-model", &fields.jev_model, "模型名称"))
+                .child(note(
+                    ui,
+                    "自动识别 /v1/systemone 与 /v1/decisions；指向本机开源服务（如 http://127.0.0.1:11434 或 http://127.0.0.1:3000）时无需填写 API Key。",
+                ));
+        } else if s.jev.mode == JevMode::Yce {
+            jev_card = jev_card
+                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
+                .child(ui.textarea(&fields.jev_pool, "多节点配置池").h(ui.s(80.)))
+                .child(field("jev-model", &fields.jev_model, "默认模型"))
+                .child(note(
+                    ui,
+                    "每行按「别名|密钥|地址」填写，失败节点自动冷却 60 秒并故障转移；本机地址密钥可留空。",
+                ));
+        }
+
+        if s.jev.mode != JevMode::Off {
+            let wait_bucket: u64 = match s.jev.selection_wait_ms {
+                0..=1500 => 1000,
+                1501..=2250 => 2000,
+                2251..=3250 => 2500,
+                _ => 4000,
+            };
+            let conf_tier = confidence_tier(s.jev.min_confidence);
+
+            jev_card = jev_card
+                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
+                .child(self.switch(
+                    ui,
+                    "高一致直出",
+                    "多路完全一致或高共识时 0ms 直接采纳，跳过模型耗时与费用。",
+                    s.jev.skip_similar,
+                    |s, b| s.jev.skip_similar = b,
+                ))
+                .child(setting(
+                    ui,
+                    "触发阈值",
+                    "达到该比例的渠道定稿后立即进入优选，不必死等最慢渠道。",
+                    self.choose(
+                        ui,
+                        "jev-threshold",
+                        match s.jev.selection_threshold {
+                            SelectionThreshold::Half => "半数渠道",
+                            SelectionThreshold::TwoThirds => "三分之二（推荐）",
+                            SelectionThreshold::All => "全部渠道",
+                        },
+                        s.jev.selection_threshold,
+                        vec![
+                            (SelectionThreshold::Half, "半数渠道".into()),
+                            (SelectionThreshold::TwoThirds, "三分之二（推荐）".into()),
+                            (SelectionThreshold::All, "全部渠道".into()),
+                        ],
+                        |s, v| s.jev.selection_threshold = v,
+                    ),
+                ))
+                .child(setting(
+                    ui,
+                    "慢渠道等待上限",
+                    "首条定稿后最多等待其余渠道多久，超时即用已就绪候选优选。",
+                    self.choose(
+                        ui,
+                        "jev-wait-ms",
+                        match wait_bucket {
+                            1000 => "1.0 秒",
+                            2000 => "2.0 秒",
+                            2500 => "2.5 秒（推荐）",
+                            _ => "4.0 秒",
+                        },
+                        wait_bucket,
+                        vec![
+                            (1000u64, "1.0 秒".into()),
+                            (2000u64, "2.0 秒".into()),
+                            (2500u64, "2.5 秒（推荐）".into()),
+                            (4000u64, "4.0 秒".into()),
+                        ],
+                        |s, v| s.jev.selection_wait_ms = v,
+                    ),
+                ));
+
+            if s.jev.mode != JevMode::Local {
+                jev_card = jev_card.child(setting(
+                    ui,
+                    "低置信转手选",
+                    "决策模型把握不足或主动弃权时暂停自动上屏，高亮推荐项待回车确认。",
+                    self.choose(
+                        ui,
+                        "jev-min-conf",
+                        match conf_tier {
+                            0 => "关闭（始终自动上屏）",
+                            45 => "宽松（< 45% 转手选）",
+                            55 => "标准（< 55% 转手选）",
+                            _ => "严格（< 70% 转手选）",
+                        },
+                        conf_tier,
+                        vec![
+                            (0u8, "关闭（始终自动上屏）".into()),
+                            (45u8, "宽松（< 45% 转手选）".into()),
+                            (55u8, "标准（< 55% 转手选）".into()),
+                            (70u8, "严格（< 70% 转手选）".into()),
+                        ],
+                        |s, v| s.jev.min_confidence = (v as f64) / 100.0,
+                    ),
+                ));
+            }
+
+            jev_card = jev_card
                 .child(
                     row()
                         .gap(ui.s(8.))
                         .child(
                             ui.button("jev-test", Variant::Outline, Size::Medium)
                                 .disabled(matches!(hub.jev_test, AsyncStatus::Busy))
-                                .child("测试选择")
+                                .child("测试优选")
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     let cfg = v.form(cx).jev;
                                     v.hub.update(cx, |h, cx| h.run_jev_test(cfg, cx));
@@ -290,7 +435,7 @@ impl SettingsView {
             .child(title(ui, "多渠道智能定稿"))
             .child(note(
                 ui,
-                "开启后，多路候选文字会发送到你配置的服务。融合定稿优先于智能选择；密钥经系统加密保护仅保存在本机。",
+                "开启后，多路候选将先经本地防复读/防截断与共识评估，有分歧时再交由配置服务裁决。融合定稿优先于智能选择；密钥经系统加密仅保存在本机。",
             ))
             .child(llm_card)
             .child(section(ui, "智能选择"))
@@ -306,9 +451,9 @@ impl SettingsView {
             return;
         }
         if !next.jev.endpoint.is_empty()
-            && let Err(e) = validate_https_or_loopback_url(&next.jev.endpoint, "Jev 服务地址")
+            && let Err(e) = validate_https_or_loopback_url(&next.jev.endpoint, "智能选择服务地址")
         {
-            self.toast(format!("Jev 服务地址无效：{e:#}"), cx);
+            self.toast(format!("智能选择服务地址无效：{e:#}"), cx);
             return;
         }
         self.update(cx, |s| {

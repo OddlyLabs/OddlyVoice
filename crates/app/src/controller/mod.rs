@@ -419,8 +419,9 @@ impl Controller {
                 post_gen,
                 res,
                 cand_rows,
+                fallback_row,
             } if generation == self.generation => {
-                self.on_jev_done(post_gen, res, cand_rows);
+                self.on_jev_done(post_gen, res, cand_rows, fallback_row);
             }
             Msg::PickExpand(exp) => {
                 if let Session::Pick(pick) = &mut self.session {
@@ -1914,9 +1915,26 @@ impl Controller {
 
         if finished {
             self.timeout_token = self.timeout_token.wrapping_add(1);
+            let manual_rec = if let Session::Pick(pick) = &self.session
+                && !pick.llm_started
+                && !pick.jev_started
+                && !pick.user_picked
+                && !pick.sel_remembered
+            {
+                let (rows, rep) = self.evaluate_pick_consensus(false, 0.92);
+                (rows.len() >= 2)
+                    .then(|| rep.recommended_index.and_then(|i| rows.get(i).copied()))
+                    .flatten()
+            } else {
+                None
+            };
             let mut need_sync = false;
             if let Session::Pick(pick) = &mut self.session {
                 pick.choose_pending = false;
+                if let Some(rec) = manual_rec {
+                    pick.sel = rec;
+                    pick.sel_final = false;
+                }
                 if !pick.llm_started && !pick.jev_started && !pick.expanded {
                     pick.expanded = true;
                     need_sync = true;
@@ -2776,8 +2794,12 @@ mod tests {
                 ms: 10,
                 alias: String::new(),
                 key: String::new(),
+                confidence: Some(0.9),
+                margin: Some(0.8),
+                abstained: false,
             }),
             cand_rows: vec![0, 1],
+            fallback_row: Some(0),
         });
         assert!(matches!(&ctl.session, Session::Pick(p) if p.choose_pending && p.sel == 2));
         ctl.done("c", 0, Ok("第三路".into()));
@@ -2928,5 +2950,134 @@ mod tests {
         ctl.handle(Msg::Unpause);
         assert!(!ctl.standby_skipped_bt);
         assert!(ctl.standby_retry_after.is_none());
+    }
+
+    #[tokio::test]
+    async fn jev_exact_and_high_consensus_commits_locally_without_network() {
+        let mut s = Settings::default();
+        s.jev.mode = JevMode::Official;
+        // 故意不配可用端点，验证命中高共识时完全不发网络请求直接 0ms 上屏
+        s.jev.key = "k-test".into();
+        s.jev.endpoint = "https://127.0.0.1:1/unreachable".into();
+        s.jev.skip_similar = true;
+        let (mut ctl, mut ui_rx) = make_test_controller(s);
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, "今天下午三点开会记得带ppt"),
+                make_row("b", RowState::Final, "今天下午三点开会，记得带 PPT。"),
+                make_row("c", RowState::Final, "今天下午三点开灰记得带ppt"),
+            ],
+            false,
+        );
+        ctl.recording = false;
+
+        ctl.maybe_trigger_post_process(true);
+
+        assert!(ctl.session.is_idle(), "高共识应直接上屏并结束 Pick 会话");
+        let mut delivered = Vec::new();
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let UiEvent::DraftText(t) = ev {
+                delivered.push(t);
+            }
+        }
+        assert_eq!(delivered, ["今天下午三点开会，记得带 PPT。"]);
+    }
+
+    #[tokio::test]
+    async fn local_mode_commits_on_consensus_and_highlights_recommendation_on_divergence() {
+        let mut s = Settings::default();
+        s.jev.mode = JevMode::Local;
+        s.jev.skip_similar = true;
+
+        // 1. 存在实质分歧：不盲目上屏，展开面板、标记 LowConfidence 并高亮 MBR 推荐项
+        let (mut ctl, _rx) = make_test_controller(s.clone());
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, "完全不同的句子甲"),
+                make_row("b", RowState::Final, "去会议室讨论架构方案。"),
+                make_row("c", RowState::Final, "去会议室讨论架构方案吧"),
+            ],
+            false,
+        );
+        ctl.recording = false;
+        ctl.maybe_trigger_post_process(true);
+
+        let Session::Pick(pick) = &ctl.session else {
+            panic!("分歧较大时本地模式应保留候选面板供用户确认");
+        };
+        assert_eq!(pick.jev_status, JevStatus::LowConfidence);
+        assert!(pick.expanded);
+        assert_eq!(pick.sel, 1, "应默认高亮更一致且带标点的推荐项");
+
+        // 2. 达成多数一致：0ms 直接上屏
+        let (mut ctl2, mut rx2) = make_test_controller(s);
+        seed_pick_session(
+            &mut ctl2,
+            vec![
+                make_row("a", RowState::Final, "明天上午十点评审"),
+                make_row("b", RowState::Final, "明天上午十点评审。"),
+            ],
+            false,
+        );
+        ctl2.recording = false;
+        ctl2.maybe_trigger_post_process(true);
+        assert!(ctl2.session.is_idle());
+        let mut delivered = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            if let UiEvent::DraftText(t) = ev {
+                delivered.push(t);
+            }
+        }
+        assert_eq!(delivered, ["明天上午十点评审。"]);
+    }
+
+    #[tokio::test]
+    async fn jev_low_confidence_or_abstain_pauses_and_highlights_recommended_row() {
+        let mut s = Settings::default();
+        s.jev.mode = JevMode::Official;
+        s.jev.key = "k-test".into();
+        s.jev.min_confidence = 0.60;
+        let (mut ctl, _rx) = make_test_controller(s);
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, "今天去开灰"),
+                make_row("b", RowState::Final, "今天去开会"),
+            ],
+            false,
+        );
+
+        // 置信度低于 0.60：不自动上屏，高亮模型选中的行并提示用户确认
+        ctl.on_jev_done(
+            0,
+            Ok(oddly_core::jev::JevPickResult {
+                index: 1,
+                text: "今天去开会".into(),
+                ms: 45,
+                alias: "official".into(),
+                key: "k-test".into(),
+                confidence: Some(0.51),
+                margin: Some(0.02),
+                abstained: false,
+            }),
+            vec![0, 1],
+            Some(1),
+        );
+        let Session::Pick(pick) = &ctl.session else {
+            panic!("低置信度结果不应盲目自动上屏");
+        };
+        assert_eq!(pick.jev_status, JevStatus::LowConfidence);
+        assert_eq!(pick.sel, 1);
+        assert!(pick.expanded);
+
+        // 远端失败时也应高亮本地 MBR 回退推荐行
+        ctl.on_jev_done(0, Err("超时".into()), vec![0, 1], Some(1));
+        let Session::Pick(pick) = &ctl.session else {
+            panic!("失败时应保留面板");
+        };
+        assert_eq!(pick.jev_status, JevStatus::Failed);
+        assert_eq!(pick.sel, 1);
     }
 }

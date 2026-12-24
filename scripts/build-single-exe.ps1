@@ -167,9 +167,9 @@ try {
     $mdLines.Add("| --- | --- | ---: | --- |")
     if ($setupExe) {
         $setupMb = [math]::Round($setupSize / 1MB, 2)
-        $mdLines.Add("| **标准安装版（推荐）** | [$setupName]($releaseUrlBase/$setupName) | $setupMb MB | 免管理员权限安装至当前用户目录，自动创建开始菜单快捷方式，可选桌面图标与静默开机自启，支持完整卸载与应用内自动更新 |")
+        $mdLines.Add("| **标准安装版（推荐）** | [$setupName]($releaseUrlBase/$setupName) | $setupMb MB | 免管理员权限安装至当前用户目录，默认创建桌面与开始菜单快捷方式（支持一键定位固定到开始屏幕），可选静默开机自启，支持完整卸载与应用内自动更新 |")
     }
-    $mdLines.Add("| **绿色便携版** | [$assetName]($releaseUrlBase/$assetName) | $portableMb MB | 单文件免安装，双击即可运行，支持应用内一键自动更新 |")
+    $mdLines.Add("| **绿色便携版** | [$assetName]($releaseUrlBase/$assetName) | $portableMb MB | 单文件免安装，双击即可运行；内置「桌面快捷方式 / 开始菜单入口 / 固定到开始菜单」一键管理与应用内自动更新 |")
     $mdLines.Add("")
     $mdLines.Add("### 使用说明")
     $mdLines.Add("- **应用内自动更新**：已安装版与便携版用户均可在「设置 → 关于」或托盘菜单中一键更新；开机自启默认隐藏主窗口并常驻系统托盘。")

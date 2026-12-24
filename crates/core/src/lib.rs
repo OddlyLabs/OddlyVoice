@@ -2,6 +2,7 @@ pub mod audio;
 pub mod jev;
 pub mod llm;
 pub mod plugin;
+pub mod selector;
 pub mod system_speech;
 pub mod util;
 pub mod ws;

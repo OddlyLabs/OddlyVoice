@@ -57,6 +57,8 @@ pub enum JevStatus {
     #[default]
     Idle,
     Busy,
+    /// 模型把握不足或本地分歧较大，已自动高亮推荐项待用户一键确认
+    LowConfidence,
     Failed,
 }
 
@@ -250,6 +252,7 @@ pub enum Msg {
         post_gen: u64,
         res: Result<JevPickResult, String>,
         cand_rows: Vec<usize>,
+        fallback_row: Option<usize>,
     },
     PickExpand(bool),
     PickChoose(usize),

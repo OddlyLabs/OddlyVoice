@@ -1057,6 +1057,12 @@ pub fn invalidate_window(hwnd: isize) {
 mod autostart;
 pub use autostart::{autostart_status, reconcile_autostart, set_autostart_checked};
 
+mod shortcuts;
+pub use shortcuts::{
+    init_app_identity, reconcile_shortcuts, reveal_start_menu_shortcut, set_desktop_shortcut,
+    set_start_menu_shortcut, shortcuts_status,
+};
+
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
