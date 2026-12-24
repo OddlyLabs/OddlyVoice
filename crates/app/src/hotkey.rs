@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const THRESHOLD: Duration = Duration::from_millis(300);
+const THRESHOLD: Duration = Duration::from_millis(180);
 const MOD_MASK: u8 = pf::CTRL | pf::ALT | pf::SHIFT | pf::META;
 
 type EmitFn = Arc<dyn Fn(HotEvent) + Send + Sync>;
@@ -13,6 +13,7 @@ type EmitFn = Arc<dyn Fn(HotEvent) + Send + Sync>;
 #[derive(Debug, Clone)]
 pub enum HotEvent {
     Press,
+    PressCancel,
     LongPress,
     Release,
     Tap,
@@ -304,7 +305,7 @@ fn handle(
                 return true;
             }
             if s.down_code.is_some() && !s.active {
-                cancel_pending(&mut s);
+                cancel_pending(&mut s, emit);
             }
             false
         }
@@ -326,7 +327,7 @@ fn handle(
                 && ((hold_code != 0 && e.code == hold_code) || Some(e.code) == tap_code);
             if !ours {
                 if s.down_code.is_some() && !s.active {
-                    cancel_pending(&mut s);
+                    cancel_pending(&mut s, emit);
                 }
                 return false;
             }
@@ -367,8 +368,13 @@ fn finish_modifier_release(
         && s.pressed_at.is_some_and(|t| t.elapsed() < THRESHOLD)
     {
         emit(HotEvent::Tap);
-    } else if swallowed {
-        pf::inject_key_tap(code);
+    } else {
+        if !s.cancelled {
+            emit(HotEvent::PressCancel);
+        }
+        if swallowed {
+            pf::inject_key_tap(code);
+        }
     }
     swallowed
 }
@@ -394,6 +400,9 @@ fn cleanup_released_when_inactive(
             if s.active {
                 s.active = false;
                 emit(HotEvent::Release);
+            } else if !s.cancelled {
+                s.cancelled = true;
+                emit(HotEvent::PressCancel);
             }
             swallowed
         }
@@ -453,8 +462,11 @@ fn handle_hold_combo(
     false
 }
 
-fn cancel_pending(s: &mut State) {
-    s.cancelled = true;
+fn cancel_pending(s: &mut State, emit: &EmitFn) {
+    if !s.cancelled {
+        s.cancelled = true;
+        emit(HotEvent::PressCancel);
+    }
     s.generation += 1;
     if std::mem::take(&mut s.held_swallowed)
         && let Some(c) = s.down_code
@@ -674,5 +686,89 @@ mod tests {
             assert!(handle(&sh,&st,&timer,&emit,&key));
             assert!(!handle(&sh,&st,&timer,&emit,&key));
         }
+    }
+
+    #[test]
+    fn modifier_press_cancel_fires_once_on_combo_and_short_non_tap_release() {
+        let sh = Arc::new(Shared::default());
+        *sh.config.write().unwrap() = Config {
+            hold_code: 0xA5, // Right Alt
+            hold_combo: None,
+            tap: Some(Shortcut {
+                code: 0xA3, // Right Ctrl
+                mods: 0,
+                name: "右 Ctrl".into(),
+            }),
+        };
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emit: EmitFn = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        // 不启动后台定时器线程，确定性测试按键状态机本身
+        let timer = LongPressTimer {
+            pending: Mutex::default(),
+            cv: Condvar::new(),
+        };
+
+        // 1. 按下右 Alt 后很快松开（非点按热键）→ Press + PressCancel
+        let alt_down = KeyEvent {
+            kind: KeyKind::Modifier(true),
+            code: 0xA5,
+            mods: pf::ALT,
+            repeat: false,
+            chars: None,
+        };
+        let alt_up = KeyEvent {
+            kind: KeyKind::Modifier(false),
+            code: 0xA5,
+            mods: 0,
+            repeat: false,
+            chars: None,
+        };
+        handle(&sh, &st, &timer, &emit, &alt_down);
+        st.lock().unwrap().held_swallowed = false; // 单测不触发真实系统 SendInput
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Press)));
+        handle(&sh, &st, &timer, &emit, &alt_up);
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::PressCancel)));
+        assert!(rx.try_recv().is_err());
+
+        // 2. 按下右 Alt 后紧接着按字母键（形成组合键）→ 只发一次 PressCancel，抬起不再重复发
+        handle(&sh, &st, &timer, &emit, &alt_down);
+        st.lock().unwrap().held_swallowed = false;
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Press)));
+        let letter_c = KeyEvent {
+            kind: KeyKind::Down,
+            code: 0x43,
+            mods: pf::ALT,
+            repeat: false,
+            chars: None,
+        };
+        handle(&sh, &st, &timer, &emit, &letter_c);
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::PressCancel)));
+        handle(&sh, &st, &timer, &emit, &alt_up);
+        assert!(rx.try_recv().is_err());
+
+        // 3. 短按点按热键（右 Ctrl）→ Press + Tap，不发 PressCancel
+        let ctrl_down = KeyEvent {
+            kind: KeyKind::Modifier(true),
+            code: 0xA3,
+            mods: pf::CTRL,
+            repeat: false,
+            chars: None,
+        };
+        let ctrl_up = KeyEvent {
+            kind: KeyKind::Modifier(false),
+            code: 0xA3,
+            mods: 0,
+            repeat: false,
+            chars: None,
+        };
+        handle(&sh, &st, &timer, &emit, &ctrl_down);
+        st.lock().unwrap().held_swallowed = false;
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Press)));
+        handle(&sh, &st, &timer, &emit, &ctrl_up);
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Tap)));
+        assert!(rx.try_recv().is_err());
     }
 }

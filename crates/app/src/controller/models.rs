@@ -258,6 +258,7 @@ pub enum Msg {
     PickHoverLeave(u64, HoverTarget),
     PickKey(Special),
     Pause,
+    Unpause,
     DraftToggle,
     DraftCancel,
     CompareToggle,
@@ -284,6 +285,19 @@ pub enum Msg {
         recorder_gen: u64,
         is_resume: bool,
         res: Result<Recorder, String>,
+    },
+    StandbyStarted {
+        token: u64,
+        mic_setting: String,
+        res: Result<Option<Recorder>, String>,
+    },
+    SpeculativeStarted {
+        token: u64,
+        mic_setting: String,
+        res: Result<Recorder, String>,
+    },
+    SpeculativeTimeout {
+        token: u64,
     },
     PickCaretReady {
         generation: u64,

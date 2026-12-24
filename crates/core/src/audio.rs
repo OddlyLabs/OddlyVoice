@@ -2,8 +2,10 @@ use crate::{Audio, AudioFrame};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::{FftFixedIn, Resampler};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[cfg(target_os = "macos")]
@@ -315,41 +317,168 @@ pub fn watch_microphones(on_change: impl Fn(Vec<String>) + Send + 'static) {
         .ok();
 }
 
+/// 判断设备名是否属于蓝牙通话/免提通道（常驻打开会迫使耳机切入 HFP/SCO 低音质模式）
+pub fn is_bluetooth_mic_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "hands-free",
+        "handsfree",
+        "ag audio",
+        "bthhfenum",
+        "bluetooth",
+        "hfp",
+        "airpods",
+        "freebuds",
+        "galaxy buds",
+        "pixel buds",
+        "wh-1000",
+        "wf-1000",
+        "beats",
+        "蓝牙",
+        "免提",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
 type LevelFn = Box<dyn Fn(f32) + Send>;
+
+enum Sink {
+    /// 热备/预采环形缓冲：仅在内存中滚动保留最近 N 帧 20ms 音频，不唤醒 UI 也不发送给 ASR
+    Ring {
+        buf: VecDeque<AudioFrame>,
+        max_frames: usize,
+    },
+    /// 正式录音态：20ms 帧实时送给 ASR，每 40ms 上报一次峰值电平给 UI
+    Live {
+        tx: mpsc::UnboundedSender<AudioFrame>,
+        on_level: LevelFn,
+        level_peak: f32,
+        level_frames: u8,
+    },
+    Closed,
+}
 
 struct Shared {
     framer: Framer,
-    tx: Option<mpsc::UnboundedSender<AudioFrame>>,
-    on_level: LevelFn,
-    level_peak: f32,
-    level_frames: u8,
+    sink: Sink,
+    last_callback: Option<Instant>,
 }
 
 impl Shared {
+    fn new(framer: Framer, sink: Sink) -> Self {
+        Self {
+            framer,
+            sink,
+            last_callback: None,
+        }
+    }
+
     fn feed(&mut self, mono: &[f32]) {
-        let on_level = &self.on_level;
-        let tx = &self.tx;
-        let level_peak = &mut self.level_peak;
-        let level_frames = &mut self.level_frames;
-        self.framer.push_each(mono, |f| {
-            // 每 2 帧（40ms / 25Hz）上报一次峰值电平给 UI，保留峰值同时减少 50% 主线程重绘唤醒；
-            // 识别音频帧仍按完整 20ms 实时零延迟发送给各 ASR 引擎。
-            *level_peak = level_peak.max(level(&f));
-            *level_frames = level_frames.wrapping_add(1);
-            if *level_frames >= 2 {
-                on_level(*level_peak);
-                *level_peak = 0.0;
-                *level_frames = 0;
+        self.last_callback = Some(Instant::now());
+        let sink = &mut self.sink;
+        self.framer.push_each(mono, |f| match sink {
+            Sink::Ring { buf, max_frames } => {
+                if *max_frames == 0 {
+                    buf.clear();
+                    return;
+                }
+                while buf.len() >= *max_frames {
+                    buf.pop_front();
+                }
+                buf.push_back(f);
             }
-            if let Some(sender) = tx {
-                let _ = sender.send(f);
+            Sink::Live {
+                tx,
+                on_level,
+                level_peak,
+                level_frames,
+            } => {
+                // 每 2 帧（40ms / 25Hz）上报一次峰值电平给 UI，保留峰值同时减少 50% 主线程重绘唤醒；
+                // 识别音频帧仍按完整 20ms 实时零延迟发送给各 ASR 引擎。
+                *level_peak = level_peak.max(level(&f));
+                *level_frames = level_frames.wrapping_add(1);
+                if *level_frames >= 2 {
+                    on_level(*level_peak);
+                    *level_peak = 0.0;
+                    *level_frames = 0;
+                }
+                let _ = tx.send(f);
             }
+            Sink::Closed => {}
         });
+    }
+
+    fn set_ring_capacity(&mut self, max_frames: usize) {
+        if let Sink::Ring {
+            buf,
+            max_frames: cap,
+        } = &mut self.sink
+        {
+            *cap = max_frames;
+            while buf.len() > max_frames {
+                buf.pop_front();
+            }
+        }
+    }
+
+    /// 原子冲刷环形预录帧到实时通道并切换至 `Sink::Live`，确保预录与实时采集无缝衔接
+    fn attach_live(&mut self, tx: mpsc::UnboundedSender<AudioFrame>, on_level: LevelFn) -> usize {
+        let mut flushed = 0usize;
+        if let Sink::Ring { buf, .. } = &mut self.sink {
+            flushed = buf.len();
+            while let Some(frame) = buf.pop_front() {
+                let _ = tx.send(frame);
+            }
+        }
+        self.sink = Sink::Live {
+            tx,
+            on_level,
+            level_peak: 0.0,
+            level_frames: 0,
+        };
+        flushed
+    }
+
+    /// 补齐当前录音尾帧、关闭实时通道（向 ASR 发送 EOF），并将同一条音频流切回空环形缓冲继续热备
+    fn detach_to_ring(&mut self, max_frames: usize) {
+        let tail_frames = self.framer.flush();
+        if let Sink::Live { tx, .. } = &self.sink {
+            for f in tail_frames {
+                let _ = tx.send(f);
+            }
+        }
+        self.sink = Sink::Ring {
+            buf: VecDeque::with_capacity(max_frames),
+            max_frames,
+        };
+    }
+
+    fn close_sink(&mut self) {
+        let tail_frames = self.framer.flush();
+        if let Sink::Live { tx, .. } = &self.sink {
+            for f in tail_frames {
+                let _ = tx.send(f);
+            }
+        }
+        self.sink = Sink::Closed;
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 /// 麦克风采集；cpal Stream 不能跨线程，放在专用线程里持有
 pub struct Recorder {
+    requested_mic: String,
+    device_name: String,
+    bluetooth: bool,
+    alive: Arc<AtomicBool>,
+    started_at: Instant,
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     shared: Arc<Mutex<Shared>>,
@@ -369,6 +498,46 @@ impl Recorder {
         tx: mpsc::UnboundedSender<AudioFrame>,
         on_level: impl Fn(f32) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_inner(
+            mic,
+            Sink::Live {
+                tx,
+                on_level: Box::new(on_level),
+                level_peak: 0.0,
+                level_frames: 0,
+            },
+            false,
+        )?
+        .ok_or_else(|| anyhow!("没有可用的麦克风"))
+    }
+
+    /// 以环形预录模式打开麦克风（用于按键按下瞬间的临时预采，不跳过蓝牙设备）
+    pub fn start_ring(mic: Option<&str>, max_frames: usize) -> Result<Self> {
+        Self::start_inner(
+            mic,
+            Sink::Ring {
+                buf: VecDeque::with_capacity(max_frames),
+                max_frames,
+            },
+            false,
+        )?
+        .ok_or_else(|| anyhow!("没有可用的麦克风"))
+    }
+
+    /// 以常驻热备环形预录模式打开麦克风；若解析到蓝牙免提设备则返回 `Ok(None)`，避免强切 HFP 影响音质
+    pub fn start_ring_non_bluetooth(mic: Option<&str>, max_frames: usize) -> Result<Option<Self>> {
+        Self::start_inner(
+            mic,
+            Sink::Ring {
+                buf: VecDeque::with_capacity(max_frames),
+                max_frames,
+            },
+            true,
+        )
+    }
+
+    fn start_inner(mic: Option<&str>, sink: Sink, skip_bluetooth: bool) -> Result<Option<Self>> {
+        let requested_mic = mic.unwrap_or_default().to_string();
         let host = cpal::default_host();
         let device = mic
             .filter(|m| !m.is_empty())
@@ -376,28 +545,37 @@ impl Recorder {
             .and_then(|m| selected_device(&host, m))
             .or_else(|| host.default_input_device())
             .ok_or_else(|| anyhow!("没有可用的麦克风"))?;
+        let device_name = device.name().unwrap_or_default();
+        let bluetooth = is_bluetooth_mic_name(&device_name);
+        if skip_bluetooth && bluetooth {
+            return Ok(None);
+        }
         let config = device
             .default_input_config()
             .map_err(|e| anyhow!("麦克风打开失败：{e}"))?;
         if config.channels() == 0 {
             return Err(anyhow!("麦克风输入通道尚未就绪"));
         }
-        let shared = Arc::new(Mutex::new(Shared {
-            framer: Framer::new(config.sample_rate().0)?,
-            tx: Some(tx),
-            on_level: Box::new(on_level),
-            level_peak: 0.0,
-            level_frames: 0,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Framer::new(config.sample_rate().0)?,
+            sink,
+        )));
+        let alive = Arc::new(AtomicBool::new(true));
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let sh = shared.clone();
+        let alive_thread = alive.clone();
         let thread = std::thread::Builder::new()
             .name("oddlyvoice-audio-cap".into())
             .spawn(move || {
+                let _alive_guard = AliveGuard(alive_thread.clone());
                 let channels = config.channels() as usize;
                 let stream_cfg: cpal::StreamConfig = config.clone().into();
-                let err_fn = |e| eprintln!("audio stream error: {e}");
+                let alive_err = alive_thread.clone();
+                let err_fn = move |e| {
+                    alive_err.store(false, Ordering::Release);
+                    eprintln!("audio stream error: {e}");
+                };
                 macro_rules! build {
                     ($t:ty, $conv:expr) => {{
                         let sh = sh.clone();
@@ -452,11 +630,68 @@ impl Recorder {
             })
             .map_err(|e| anyhow!("无法创建音频采集线程：{e}"))?;
         ready_rx.recv().map_err(|_| anyhow!("麦克风线程异常退出"))??;
-        Ok(Self {
+        Ok(Some(Self {
+            requested_mic,
+            device_name,
+            bluetooth,
+            alive,
+            started_at: Instant::now(),
             stop: Some(stop_tx),
             thread: Some(thread),
             shared,
-        })
+        }))
+    }
+
+    pub fn requested_mic(&self) -> &str {
+        &self.requested_mic
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn is_bluetooth(&self) -> bool {
+        self.bluetooth
+    }
+
+    /// 检查采集线程存活且回调未静默假死（兼容系统休眠唤醒后 WASAPI 流失效检测）
+    pub fn is_healthy(&self, max_stale: Duration) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        match sh.last_callback {
+            Some(t) => t.elapsed() < max_stale,
+            None => self.started_at.elapsed() < max_stale,
+        }
+    }
+
+    /// 调整环形预录缓冲容量（仅在 `Ring` 模式下生效）
+    pub fn set_ring_capacity(&self, max_frames: usize) {
+        let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.set_ring_capacity(max_frames);
+    }
+
+    /// 零延迟将热备/预采流切换为正式录音流：冲刷已缓冲预录帧并开始实时推流
+    pub fn attach_live(
+        &self,
+        tx: mpsc::UnboundedSender<AudioFrame>,
+        on_level: impl Fn(f32) + Send + 'static,
+    ) -> Result<usize> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(anyhow!("麦克风热备流已失效"));
+        }
+        let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(anyhow!("麦克风热备流已失效"));
+        }
+        Ok(sh.attach_live(tx, Box::new(on_level)))
+    }
+
+    /// 结束当前录音段（冲刷尾帧并关闭 ASR 帧流），但保留底层音频流切回空环形热备状态
+    pub fn detach_to_ring(&self, max_frames: usize) {
+        let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.detach_to_ring(max_frames);
     }
 
     /// 停止采集，补齐重采样尾帧并关闭帧流
@@ -467,14 +702,9 @@ impl Recorder {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.alive.store(false, Ordering::Release);
         let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let tail_frames = sh.framer.flush();
-        if let Some(tx) = &sh.tx {
-            for f in tail_frames {
-                let _ = tx.send(f);
-            }
-        }
-        sh.tx = None;
+        sh.close_sink();
     }
 }
 
@@ -505,6 +735,87 @@ mod tests {
         frames.extend(framer.flush());
         assert!(!frames.is_empty(), "flush should emit resampled tail frames");
         assert!(frames.iter().all(|f| f.len() == FRAME));
+    }
+
+    #[test]
+    fn ring_preroll_flushes_in_order_and_detaches_cleanly_for_reuse() {
+        let mut shared = Shared::new(
+            Framer::new(16_000).unwrap(),
+            Sink::Ring {
+                buf: VecDeque::with_capacity(3),
+                max_frames: 3,
+            },
+        );
+        // 推入 5 个可区分的 20ms 帧（值分别为 0.1..0.5），容量为 3 应只保留最新 3 帧（0.3, 0.4, 0.5）
+        for step in 1..=5 {
+            let sample = step as f32 * 0.1;
+            shared.feed(&vec![sample; FRAME]);
+        }
+        assert!(shared.last_callback.is_some());
+
+        // 扩容到 5 后再推 1 帧（0.6），应保留 4 帧（0.3, 0.4, 0.5, 0.6）
+        shared.set_ring_capacity(5);
+        shared.feed(&vec![0.6f32; FRAME]);
+
+        // 缩容到 3，应截断最旧的 0.3，剩余 0.4, 0.5, 0.6
+        shared.set_ring_capacity(3);
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let lv = levels.clone();
+        let flushed = shared.attach_live(
+            tx1,
+            Box::new(move |v| lv.lock().unwrap().push(v)),
+        );
+        assert_eq!(flushed, 3);
+        // 预录帧冲刷不应触发旧电平回调，避免干扰静音停录
+        assert!(levels.lock().unwrap().is_empty());
+
+        // 接管后再推入 2 帧实时音频（0.7, 0.8）
+        shared.feed(&vec![0.7f32; FRAME]);
+        shared.feed(&vec![0.8f32; FRAME]);
+        assert_eq!(levels.lock().unwrap().len(), 1);
+
+        // 切回空环形缓冲：应冲刷尾帧并关闭第一段通道（EOF）
+        shared.detach_to_ring(2);
+        let mut received = Vec::new();
+        while let Ok(frame) = rx1.try_recv() {
+            received.push(frame[0]);
+        }
+        assert!(
+            matches!(rx1.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "first channel must be closed cleanly on detach_to_ring"
+        );
+        let expected: Vec<i16> = [0.4f32, 0.5, 0.6, 0.7, 0.8]
+            .into_iter()
+            .map(to_i16)
+            .collect();
+        assert_eq!(received, expected);
+
+        // 切回环形缓冲后立即再接管，绝不能泄漏第一段旧音频
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        assert_eq!(shared.attach_live(tx2, Box::new(|_| {})), 0);
+        shared.feed(&vec![0.9f32; FRAME]);
+        let frame2 = rx2.try_recv().unwrap();
+        assert_eq!(frame2[0], to_i16(0.9));
+    }
+
+    #[test]
+    fn bluetooth_mic_detection_skips_hfp_but_keeps_builtin_and_usb() {
+        assert!(is_bluetooth_mic_name("耳机 (AirPods Pro Hands-Free AG Audio)"));
+        assert!(is_bluetooth_mic_name("Headset (WH-1000XM5 Hands-Free)"));
+        assert!(is_bluetooth_mic_name("FreeBuds Pro 3 免提"));
+        assert!(is_bluetooth_mic_name("蓝牙免提音频"));
+
+        assert!(!is_bluetooth_mic_name("麦克风阵列 (Realtek(R) Audio)"));
+        assert!(!is_bluetooth_mic_name(
+            "麦克风阵列 (适用于数字麦克风的英特尔® 智音技术)"
+        ));
+        assert!(!is_bluetooth_mic_name(
+            "Microphone Array (Intel® Smart Sound Technology for Digital Microphones)"
+        ));
+        assert!(!is_bluetooth_mic_name("Microphone (HyperX SoloCast)"));
+        assert!(!is_bluetooth_mic_name("MacBook Pro Microphone"));
     }
 }
 

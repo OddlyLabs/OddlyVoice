@@ -227,6 +227,8 @@ pub struct Settings {
     pub streaming: bool,
     pub live_text: bool,
     pub mic: String,
+    /// 麦克风热备预录：空闲时保持非蓝牙麦克风待机并预录最近 200ms 语音，消除长按开口漏字
+    pub mic_preroll: bool,
     /// 多渠道模式下同时识别的插件 ID 列表（至少 2 个）
     pub multi: Vec<String>,
     /// 各插件的用户配置项（如 apiKey、baseUrl、model、host、port 等）
@@ -303,6 +305,7 @@ impl Default for Settings {
             streaming: true,
             live_text: true,
             mic: String::new(),
+            mic_preroll: true,
             multi: vec!["system-speech".into(), "openai-whisper".into()],
             plugin_configs: BTreeMap::new(),
             plugin_sources: Vec::new(),
@@ -814,5 +817,13 @@ mod tests {
         s.llm.api_key="new-key".into();
         s.encrypt_secrets_in_place().unwrap();
         assert_eq!(pf::unprotect_secret(&s.llm.api_key).unwrap(),"new-key");
+    }
+
+    #[test]
+    fn mic_preroll_defaults_true_for_legacy_json() {
+        let legacy: Settings = serde_json::from_str(r#"{"mic":""}"#).unwrap();
+        assert!(legacy.mic_preroll);
+        let disabled: Settings = serde_json::from_str(r#"{"micPreroll":false}"#).unwrap();
+        assert!(!disabled.mic_preroll);
     }
 }

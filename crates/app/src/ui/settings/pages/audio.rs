@@ -74,6 +74,13 @@ impl SettingsView {
                             })),
                     ),
             ))
+            .child(self.switch(
+                ui,
+                "麦克风热备预录",
+                "保持非蓝牙麦克风待机并预录前 200ms 语音，消除长按开口漏字；关闭后仅在按键按下时临时开启。",
+                s.mic_preroll,
+                |s, on| s.mic_preroll = on,
+            ))
             .child(section(ui, "录音时的声音"))
             .child(self.switch(
                 ui,

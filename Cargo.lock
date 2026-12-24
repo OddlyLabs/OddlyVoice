@@ -5673,7 +5673,7 @@ dependencies = [
 
 [[package]]
 name = "oddly-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5703,7 +5703,7 @@ dependencies = [
 
 [[package]]
 name = "oddly-platform"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -5713,7 +5713,7 @@ dependencies = [
 
 [[package]]
 name = "oddly-voice"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "flate2",

@@ -639,6 +639,8 @@ impl AppHub {
         self.hk.paused.store(self.paused, Ordering::Release);
         if self.paused {
             let _ = self.tx.send(Msg::Pause);
+        } else {
+            let _ = self.tx.send(Msg::Unpause);
         }
         self.refresh_tray();
         cx.emit(HubChanged::Settings);

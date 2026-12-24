@@ -32,6 +32,42 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
+/// 热备空闲时常驻环形缓冲帧数（10 × 20ms = 200ms），兼顾起音兜底与不混入过早环境声
+const STANDBY_IDLE_FRAMES: usize = 10;
+/// 按下修饰键等待长按阈值期间的缓冲上限（28 × 20ms = 560ms），完整覆盖按下前 200ms + 阈值等待窗
+const STANDBY_HOLD_FRAMES: usize = 28;
+/// 热备流健康检测超时（兼容系统休眠唤醒后 WASAPI 回调静默假死）
+const RECORDER_HEALTH_TIMEOUT: Duration = Duration::from_millis(1800);
+/// 非热备模式下按键临时预采的安全超时，防止异常丢失抬键导致久占麦克风
+const SPECULATIVE_TTL: Duration = Duration::from_secs(2);
+/// 热备打开失败后的重试退避间隔，避免无麦克风环境高频空转
+const STANDBY_RETRY_BACKOFF: Duration = Duration::from_secs(6);
+
+struct StandbyRecorder {
+    mic_setting: String,
+    recorder: Recorder,
+}
+
+enum SpeculativeCapture {
+    Starting {
+        token: u64,
+        mic_setting: String,
+    },
+    Ready {
+        token: u64,
+        mic_setting: String,
+        recorder: Recorder,
+    },
+}
+
+struct PendingAttach {
+    generation: u64,
+    recorder_gen: u64,
+    is_resume: bool,
+    speculative_token: u64,
+    audio_tx: UnboundedSender<oddly_core::AudioFrame>,
+}
+
 pub struct Controller {
     settings: Arc<RwLock<Settings>>,
     settings_rev: Arc<AtomicU64>,
@@ -43,6 +79,14 @@ pub struct Controller {
     plugins: Vec<InstalledPlugin>,
     history: HistoryStore,
     recorder: Option<Recorder>,
+    standby: Option<StandbyRecorder>,
+    standby_token: u64,
+    standby_starting: bool,
+    standby_skipped_bt: bool,
+    standby_retry_after: Option<Instant>,
+    speculative: Option<SpeculativeCapture>,
+    speculative_token: u64,
+    pending_attach: Option<PendingAttach>,
     meter: Option<Recorder>,
     meter_enabled: bool,
     meter_token: u64,
@@ -117,6 +161,14 @@ impl Controller {
             plugins,
             history: HistoryStore::default(),
             recorder: None,
+            standby: None,
+            standby_token: 0,
+            standby_starting: false,
+            standby_skipped_bt: false,
+            standby_retry_after: None,
+            speculative: None,
+            speculative_token: 0,
+            pending_attach: None,
             meter: None,
             meter_enabled: false,
             meter_token: 0,
@@ -164,8 +216,9 @@ impl Controller {
     }
 
     async fn run(&mut self, rx: &mut UnboundedReceiver<Msg>) {
-        // 启动时异步预热当前启用渠道的持久型运行时（keepAlive 常驻子进程 / HTTP 连接池）
+        // 启动时异步预热当前启用渠道的持久型运行时（keepAlive 常驻子进程 / HTTP 连接池）与非蓝牙麦克风热备
         self.prewarm_persistent();
+        self.refresh_standby();
         let mut retry = tokio::time::interval(Duration::from_secs(2));
         let mut silence_tick = tokio::time::interval(Duration::from_millis(250));
         let mut partial_tick = tokio::time::interval(Duration::from_millis(16));
@@ -183,6 +236,7 @@ impl Controller {
                     }
                     if !was_idle && now_idle {
                         self.refresh_meter();
+                        self.refresh_standby();
                     }
                 }
                 _ = partial_tick.tick(), if self.partial_dirty => self.flush_partial(),
@@ -190,6 +244,7 @@ impl Controller {
                     if self.meter_enabled && self.session.is_idle() && self.meter.is_none() {
                         self.refresh_meter();
                     }
+                    self.refresh_standby();
                 }
                 _ = silence_tick.tick() => {
                     // 即使麦克风设备卡顿停止推送电平回调，仍能按静音上限自动停录
@@ -425,7 +480,17 @@ impl Controller {
                 }
             }
             Msg::PickKey(k) if matches!(self.session, Session::Pick(_)) => self.pick_key(k),
-            Msg::Pause => self.abort(None),
+            Msg::Pause => {
+                self.abort(None);
+                self.pending_attach = None;
+                self.cancel_speculative();
+                self.stop_standby();
+            }
+            Msg::Unpause => {
+                self.standby_skipped_bt = false;
+                self.standby_retry_after = None;
+                self.refresh_standby();
+            }
             Msg::CompareToggle => match &self.session {
                 Session::Compare(_) if self.recording => self.end(),
                 Session::Idle => {
@@ -438,7 +503,13 @@ impl Controller {
             Msg::CompareStop if matches!(self.session, Session::Compare(_)) => self.abort(None),
             Msg::Meter(on) => {
                 self.meter_enabled = on;
+                if on {
+                    self.stop_standby();
+                }
                 self.refresh_meter();
+                if !on {
+                    self.refresh_standby();
+                }
             }
             Msg::RefreshMeter => self.refresh_meter(),
             Msg::MeterStarted { token, recorder } => {
@@ -452,8 +523,21 @@ impl Controller {
                 }
             }
             Msg::MicrophonesChanged(mics) => {
-                let _ = self.ui_tx.send(UiEvent::Microphones(mics));
+                let _ = self.ui_tx.send(UiEvent::Microphones(mics.clone()));
                 self.refresh_meter();
+                self.standby_skipped_bt = false;
+                self.standby_retry_after = None;
+                let configured = self.settings().mic.clone();
+                let keep_existing = !configured.is_empty()
+                    && mics.iter().any(|m| m == &configured)
+                    && self.standby.as_ref().is_some_and(|sb| {
+                        sb.mic_setting == configured
+                            && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT)
+                    });
+                if !keep_existing {
+                    self.stop_standby();
+                    self.refresh_standby();
+                }
             }
             Msg::ClearHistory => {
                 self.history.clear();
@@ -473,12 +557,20 @@ impl Controller {
                 let channels_changed = self.cached_settings.channel != s.channel
                     || self.cached_settings.multi != s.multi
                     || self.cached_settings.plugin_configs != s.plugin_configs;
+                let audio_changed = self.cached_settings.mic != s.mic
+                    || self.cached_settings.mic_preroll != s.mic_preroll;
                 self.cached_settings = s.clone();
                 self.history.truncate(s.history_limit);
                 self.hk.sync_config(HotConfig::from_settings(&s));
                 self.sync_picking_hook();
                 if channels_changed {
                     self.prewarm_persistent();
+                }
+                if audio_changed {
+                    self.standby_skipped_bt = false;
+                    self.standby_retry_after = None;
+                    self.stop_standby();
+                    self.refresh_standby();
                 }
             }
             Msg::PluginsUpdated(plugins) => {
@@ -496,6 +588,38 @@ impl Controller {
                 res,
             } => {
                 self.on_recorder_started(generation, recorder_gen, is_resume, res);
+            }
+            Msg::StandbyStarted {
+                token,
+                mic_setting,
+                res,
+            } => {
+                self.on_standby_started(token, mic_setting, res);
+            }
+            Msg::SpeculativeStarted {
+                token,
+                mic_setting,
+                res,
+            } => {
+                self.on_speculative_started(token, mic_setting, res);
+            }
+            Msg::SpeculativeTimeout { token } => {
+                if self
+                    .pending_attach
+                    .as_ref()
+                    .is_some_and(|p| p.speculative_token == token)
+                {
+                    return;
+                }
+                let matches_token = matches!(
+                    &self.speculative,
+                    Some(SpeculativeCapture::Starting { token: t, .. })
+                        | Some(SpeculativeCapture::Ready { token: t, .. })
+                        if *t == token
+                );
+                if matches_token {
+                    self.cancel_speculative();
+                }
             }
             Msg::PickCaretReady { generation, caret } if generation == self.generation => {
                 let mut changed = false;
@@ -564,9 +688,13 @@ impl Controller {
         if self.hk.paused.load(Ordering::Acquire) && !matches!(e,HotEvent::RecordedHold{..}|HotEvent::RecordedTap{..}) {return;}
         match e {
             HotEvent::Press => {
-                if self.session.is_idle() {
+                if !self.recording && !matches!(self.session, Session::Compare(_)) {
                     self.prewarm();
+                    self.on_hot_press();
                 }
+            }
+            HotEvent::PressCancel => {
+                self.on_hot_press_cancel();
             }
             HotEvent::LongPress => match &self.session {
                 Session::Single(_) | Session::Pick(_) => self.resume(false, true),
@@ -577,6 +705,8 @@ impl Controller {
                 // 仅当当前录音段是由长按触发时才响应松手停录，防止与点按模式（关闭静音停录）冲突
                 if self.recording && self.session.started_by_hold() {
                     self.end();
+                } else if !self.recording {
+                    self.on_hot_press_cancel();
                 }
             }
             HotEvent::Tap => {
@@ -670,7 +800,317 @@ impl Controller {
         }
     }
 
-    /// 异步启动麦克风采集并与识别引擎建连并行执行
+    fn can_hold_standby(&self) -> bool {
+        self.settings().mic_preroll
+            && !self.hk.paused.load(Ordering::Acquire)
+            && !self.meter_enabled
+            && !self.recording
+            && !matches!(self.session, Session::Compare(_))
+    }
+
+    fn stop_standby(&mut self) {
+        self.standby_token = self.standby_token.wrapping_add(1);
+        self.standby_starting = false;
+        if let Some(sb) = self.standby.take() {
+            drop_recorder_async(sb.recorder);
+        }
+    }
+
+    fn refresh_standby(&mut self) {
+        if !self.can_hold_standby() {
+            if !self.settings().mic_preroll
+                || self.hk.paused.load(Ordering::Acquire)
+                || self.meter_enabled
+            {
+                self.stop_standby();
+            }
+            return;
+        }
+        let mic = self.settings().mic.clone();
+        if let Some(sb) = &self.standby {
+            if sb.mic_setting == mic && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) {
+                return;
+            }
+            self.stop_standby();
+        }
+        if self.standby_starting || self.standby_skipped_bt {
+            return;
+        }
+        if self
+            .standby_retry_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return;
+        }
+        self.standby_token = self.standby_token.wrapping_add(1);
+        let token = self.standby_token;
+        self.standby_starting = true;
+        let tx = self.tx.clone();
+        let mic_req = mic.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                Recorder::start_ring_non_bluetooth(Some(&mic_req), STANDBY_IDLE_FRAMES)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("热备麦克风线程异常：{e}")));
+            let _ = tx.send(Msg::StandbyStarted {
+                token,
+                mic_setting: mic,
+                res,
+            });
+        });
+    }
+
+    fn on_standby_started(
+        &mut self,
+        token: u64,
+        mic_setting: String,
+        res: Result<Option<Recorder>, String>,
+    ) {
+        if token != self.standby_token {
+            if let Ok(Some(r)) = res {
+                drop_recorder_async(r);
+            }
+            return;
+        }
+        self.standby_starting = false;
+        if !self.can_hold_standby() || mic_setting != self.settings().mic {
+            if let Ok(Some(r)) = res {
+                drop_recorder_async(r);
+            }
+            return;
+        }
+        match res {
+            Ok(Some(recorder)) => {
+                self.standby_skipped_bt = false;
+                self.standby_retry_after = None;
+                if let Some(old) = self.standby.take() {
+                    drop_recorder_async(old.recorder);
+                }
+                self.standby = Some(StandbyRecorder {
+                    mic_setting,
+                    recorder,
+                });
+            }
+            Ok(None) => {
+                // 检测到蓝牙通话/免提通道，跳过常驻热备以保护耳机播放音质
+                self.standby_skipped_bt = true;
+                self.standby_retry_after = None;
+            }
+            Err(_) => {
+                self.standby_retry_after = Some(Instant::now() + STANDBY_RETRY_BACKOFF);
+            }
+        }
+    }
+
+    fn cancel_speculative(&mut self) {
+        self.speculative_token = self.speculative_token.wrapping_add(1);
+        if let Some(SpeculativeCapture::Ready { recorder, .. }) = self.speculative.take() {
+            drop_recorder_async(recorder);
+        }
+    }
+
+    fn on_hot_press(&mut self) {
+        if self.recording || matches!(self.session, Session::Compare(_)) || self.meter.is_some() {
+            return;
+        }
+        let mic = self.settings().mic.clone();
+        // 1. 常驻热备已就绪且健康：直接扩容环形缓冲以兜住「按下前 200ms + 整个长按阈值等待窗」
+        if let Some(sb) = &self.standby {
+            if sb.mic_setting == mic && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) {
+                sb.recorder.set_ring_capacity(STANDBY_HOLD_FRAMES);
+                return;
+            }
+            self.stop_standby();
+        }
+        // 2. 已有同设备的临时预采在途或就绪：直接复用，避免重复开流
+        match &self.speculative {
+            Some(SpeculativeCapture::Starting { mic_setting, .. }) if *mic_setting == mic => {
+                return;
+            }
+            Some(SpeculativeCapture::Ready {
+                mic_setting,
+                recorder,
+                ..
+            }) if *mic_setting == mic && recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) => {
+                recorder.set_ring_capacity(STANDBY_HOLD_FRAMES);
+                return;
+            }
+            _ => {
+                self.cancel_speculative();
+            }
+        }
+        // 3. 非热备模式 / 蓝牙设备 / 热备暂未就绪：按键按下瞬间立即后台预开麦克风写入环形缓冲
+        self.speculative_token = self.speculative_token.wrapping_add(1);
+        let token = self.speculative_token;
+        self.speculative = Some(SpeculativeCapture::Starting {
+            token,
+            mic_setting: mic.clone(),
+        });
+        let tx = self.tx.clone();
+        let mic_req = mic.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                Recorder::start_ring(Some(&mic_req), STANDBY_HOLD_FRAMES)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("麦克风预采线程异常：{e}")));
+            let _ = tx.send(Msg::SpeculativeStarted {
+                token,
+                mic_setting: mic,
+                res,
+            });
+        });
+        let timeout_tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SPECULATIVE_TTL).await;
+            let _ = timeout_tx.send(Msg::SpeculativeTimeout { token });
+        });
+    }
+
+    fn on_hot_press_cancel(&mut self) {
+        if let Some(sb) = &self.standby {
+            sb.recorder.set_ring_capacity(STANDBY_IDLE_FRAMES);
+        }
+        if !self.recording && self.pending_attach.is_none() {
+            self.cancel_speculative();
+        }
+    }
+
+    fn on_speculative_started(
+        &mut self,
+        token: u64,
+        mic_setting: String,
+        res: Result<Recorder, String>,
+    ) {
+        // 情况 A：正式录音已提前发起并挂载等待此条临时预采流
+        if self
+            .pending_attach
+            .as_ref()
+            .is_some_and(|p| p.speculative_token == token)
+        {
+            let pending = self.pending_attach.take().unwrap();
+            if matches!(
+                &self.speculative,
+                Some(SpeculativeCapture::Starting { token: t, .. }) if *t == token
+            ) {
+                self.speculative = None;
+            }
+            if pending.generation != self.generation
+                || pending.recorder_gen != self.recorder_gen
+                || self.session.is_idle()
+            {
+                if let Ok(r) = res {
+                    self.release_or_park_recorder(r);
+                }
+                return;
+            }
+            match res {
+                Ok(r) => {
+                    if !self.recording {
+                        self.release_or_park_recorder(r);
+                        if pending.is_resume {
+                            self.cancel_empty_resume_tail();
+                        } else {
+                            self.abort(Some("录音时间过短".into()));
+                        }
+                        return;
+                    }
+                    let generation = pending.generation;
+                    let level_tx = self.tx.clone();
+                    match r.attach_live(pending.audio_tx, move |v| {
+                        let _ = level_tx.send(Msg::RecLevel {
+                            generation,
+                            level: v,
+                        });
+                    }) {
+                        Ok(_) => {
+                            self.recorder = Some(r);
+                        }
+                        Err(e) => {
+                            drop_recorder_async(r);
+                            self.on_recorder_started(
+                                pending.generation,
+                                pending.recorder_gen,
+                                pending.is_resume,
+                                Err(format!("{e:#}")),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.on_recorder_started(
+                        pending.generation,
+                        pending.recorder_gen,
+                        pending.is_resume,
+                        Err(e),
+                    );
+                }
+            }
+            return;
+        }
+
+        // 情况 B：尚未正式触发录音；若已被 PressCancel / 超时 / 新按键作废则立即释放
+        let still_expected = token == self.speculative_token
+            && matches!(
+                &self.speculative,
+                Some(SpeculativeCapture::Starting { token: t, .. }) if *t == token
+            )
+            && !self.recording
+            && !self.hk.paused.load(Ordering::Acquire)
+            && mic_setting == self.settings().mic;
+        if !still_expected {
+            if let Ok(r) = res {
+                drop_recorder_async(r);
+            }
+            return;
+        }
+        match res {
+            Ok(recorder) => {
+                self.speculative = Some(SpeculativeCapture::Ready {
+                    token,
+                    mic_setting,
+                    recorder,
+                });
+            }
+            Err(_) => {
+                self.speculative = None;
+            }
+        }
+    }
+
+    /// 释放或回收录音流：若开启热备预录且设备非蓝牙、流健康且与当前配置匹配，
+    /// 冲刷尾帧并关闭 ASR 通道后直接切回环形缓冲复用，否则彻底异步关闭释放。
+    fn release_or_park_recorder(&mut self, r: Recorder) {
+        let cur_mic = self.settings().mic.clone();
+        let can_recycle = self.can_hold_standby()
+            && !r.is_bluetooth()
+            && r.requested_mic() == cur_mic
+            && r.is_healthy(RECORDER_HEALTH_TIMEOUT);
+        if can_recycle {
+            r.detach_to_ring(STANDBY_IDLE_FRAMES);
+            self.standby_token = self.standby_token.wrapping_add(1);
+            self.standby_starting = false;
+            self.standby_skipped_bt = false;
+            self.standby_retry_after = None;
+            if let Some(old) = self.standby.take() {
+                drop_recorder_async(old.recorder);
+            }
+            self.standby = Some(StandbyRecorder {
+                mic_setting: cur_mic,
+                recorder: r,
+            });
+        } else {
+            drop_recorder_async(r);
+        }
+    }
+
+    /// 启动麦克风采集并与识别引擎建连并行执行：
+    /// 1) 优先零延迟接管常驻热备流（冲刷按下前 200ms + 阈值等待期预录帧）；
+    /// 2) 其次接管按键按下时已就绪或在途的临时预采流；
+    /// 3) 均不可用时回落异步冷启动。
     fn start_recorder_async(&mut self, targets: Vec<(String, usize)>, is_resume: bool) {
         self.meter_token = self.meter_token.wrapping_add(1);
         if let Some(old_meter) = self.meter.take() {
@@ -685,10 +1125,10 @@ impl Controller {
         }
         self.recording = true;
         self.recorder_gen = self.recorder_gen.wrapping_add(1);
+        self.pending_attach = None;
         self.sync_picking_hook();
         self.heard_voice = false;
         self.last_voice = Instant::now();
-        self.play_sound("start");
 
         let (audio_tx, audio_rx) = mpsc::unbounded_channel();
         match &self.session {
@@ -705,6 +1145,77 @@ impl Controller {
 
         let generation = self.generation;
         let recorder_gen = self.recorder_gen;
+
+        // 快路径 1：零延迟接管常驻热备流
+        if let Some(sb) = self.standby.take() {
+            if sb.mic_setting == mic && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) {
+                let level_tx = self.tx.clone();
+                if sb
+                    .recorder
+                    .attach_live(audio_tx.clone(), move |v| {
+                        let _ = level_tx.send(Msg::RecLevel {
+                            generation,
+                            level: v,
+                        });
+                    })
+                    .is_ok()
+                {
+                    self.cancel_speculative();
+                    self.recorder = Some(sb.recorder);
+                    self.play_sound("start");
+                    return;
+                }
+            }
+            drop_recorder_async(sb.recorder);
+        }
+
+        // 快路径 2 & 3：接管按键按下时触发的临时预采流（已就绪则 0ms 接管，在途则直接挂载）
+        match self.speculative.take() {
+            Some(SpeculativeCapture::Ready {
+                mic_setting,
+                recorder,
+                ..
+            }) if mic_setting == mic && recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) => {
+                let level_tx = self.tx.clone();
+                if recorder
+                    .attach_live(audio_tx.clone(), move |v| {
+                        let _ = level_tx.send(Msg::RecLevel {
+                            generation,
+                            level: v,
+                        });
+                    })
+                    .is_ok()
+                {
+                    self.speculative_token = self.speculative_token.wrapping_add(1);
+                    self.recorder = Some(recorder);
+                    self.play_sound("start");
+                    return;
+                }
+                drop_recorder_async(recorder);
+            }
+            Some(SpeculativeCapture::Ready { recorder, .. }) => {
+                drop_recorder_async(recorder);
+            }
+            Some(SpeculativeCapture::Starting { token, mic_setting }) if mic_setting == mic => {
+                self.speculative = Some(SpeculativeCapture::Starting { token, mic_setting });
+                self.pending_attach = Some(PendingAttach {
+                    generation,
+                    recorder_gen,
+                    is_resume,
+                    speculative_token: token,
+                    audio_tx,
+                });
+                self.play_sound("start");
+                return;
+            }
+            Some(SpeculativeCapture::Starting { .. }) => {
+                self.speculative_token = self.speculative_token.wrapping_add(1);
+            }
+            None => {}
+        }
+
+        // 兜底冷启动路径
+        self.play_sound("start");
         let tx = self.tx.clone();
         let level_tx = self.tx.clone();
         tokio::spawn(async move {
@@ -735,13 +1246,13 @@ impl Controller {
         is_resume: bool,
         res: Result<Recorder, String>,
     ) {
-        // 会话或录音轮次已过时：直接异步释放刚打开的麦克风
+        // 会话或录音轮次已过时：释放或回收刚打开的麦克风
         if generation != self.generation
             || recorder_gen != self.recorder_gen
             || self.session.is_idle()
         {
             if let Ok(r) = res {
-                drop_recorder_async(r);
+                self.release_or_park_recorder(r);
             }
             return;
         }
@@ -749,7 +1260,7 @@ impl Controller {
             Ok(r) => {
                 // 若用户在麦克风打开的几十毫秒内已松手停止
                 if !self.recording {
-                    drop_recorder_async(r);
+                    self.release_or_park_recorder(r);
                     if is_resume {
                         // 续录极短取消：不要销毁此前已经录好的段落！直接收尾当前空续录段即可
                         self.cancel_empty_resume_tail();
@@ -802,7 +1313,7 @@ impl Controller {
         self.auto_stop = false;
         self.sync_picking_hook();
         if let Some(r) = self.recorder.take() {
-            drop_recorder_async(r);
+            self.release_or_park_recorder(r);
         }
         if self.volume_ducked {
             self.volume_ducked = false;
@@ -1723,6 +2234,7 @@ impl Controller {
         self.generation = self.generation.wrapping_add(1);
         self.recorder_gen = self.recorder_gen.wrapping_add(1);
         self.timeout_token = self.timeout_token.wrapping_add(1);
+        self.pending_attach = None;
         for t in self.tasks.drain(..) {
             t.abort();
         }
@@ -1862,6 +2374,9 @@ impl Controller {
         if let Some(rec) = self.recorder.take() {
             drop_recorder_async(rec);
         }
+        self.stop_standby();
+        self.cancel_speculative();
+        self.pending_attach = None;
         if let Some(meter) = self.meter.take() {
             drop_recorder_async(meter);
         }
@@ -1899,6 +2414,7 @@ mod tests {
             assert_eq!(oddly_core::util::data_dir(), dir);
         });
         s.sound_enabled = false;
+        s.mic_preroll = false;
         let plugins = builtin_plugins();
         s.sanitize_with_plugins(&plugins);
         let settings = Arc::new(RwLock::new(s));
@@ -2356,5 +2872,61 @@ mod tests {
                 "must not deliver hovered row 0"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn press_cancel_pause_and_speculative_timeout_clear_pending_capture_state() {
+        let (mut ctl, _ui_rx) = make_test_controller(Settings::default());
+        // 模拟一条在途的临时预采（不触碰真实麦克风）
+        ctl.speculative_token = 7;
+        ctl.speculative = Some(SpeculativeCapture::Starting {
+            token: 7,
+            mic_setting: String::new(),
+        });
+
+        // PressCancel 应立即作废该预采并推进 token，防止迟到回调留下悬空流
+        ctl.hot(HotEvent::PressCancel);
+        assert!(ctl.speculative.is_none());
+        assert_eq!(ctl.speculative_token, 8);
+
+        // 模拟超时的临时预采（无 pending_attach 时）应被安全清理
+        ctl.speculative_token = 12;
+        ctl.speculative = Some(SpeculativeCapture::Starting {
+            token: 12,
+            mic_setting: String::new(),
+        });
+        ctl.handle(Msg::SpeculativeTimeout { token: 12 });
+        assert!(ctl.speculative.is_none());
+        assert_eq!(ctl.speculative_token, 13);
+
+        // 若 pending_attach 正在等待该 token，SpeculativeTimeout 不得误杀
+        let (audio_tx, _audio_rx) = mpsc::unbounded_channel();
+        ctl.speculative_token = 20;
+        ctl.speculative = Some(SpeculativeCapture::Starting {
+            token: 20,
+            mic_setting: String::new(),
+        });
+        ctl.pending_attach = Some(PendingAttach {
+            generation: 1,
+            recorder_gen: 1,
+            is_resume: false,
+            speculative_token: 20,
+            audio_tx,
+        });
+        ctl.handle(Msg::SpeculativeTimeout { token: 20 });
+        assert!(ctl.speculative.is_some());
+        assert_eq!(ctl.speculative_token, 20);
+
+        // Pause 必须中止会话、清空预采并递增热备 token
+        let prev_sb = ctl.standby_token;
+        ctl.standby_skipped_bt = true;
+        ctl.handle(Msg::Pause);
+        assert!(ctl.speculative.is_none());
+        assert_ne!(ctl.standby_token, prev_sb);
+
+        // Unpause 应清除蓝牙跳过标记（因为测试控制器 mic_preroll=false，不会打开真实硬件）
+        ctl.handle(Msg::Unpause);
+        assert!(!ctl.standby_skipped_bt);
+        assert!(ctl.standby_retry_after.is_none());
     }
 }

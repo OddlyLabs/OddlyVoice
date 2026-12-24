@@ -2,13 +2,13 @@
 ; Invoked via scripts/build-single-exe.ps1 -BuildInstaller
 
 #ifndef AppVersion
-  #define AppVersion "0.1.7"
+  #define AppVersion "0.1.8"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.7.0"
+  #define AppNumericVersion "0.1.8.0"
 #endif
 #ifndef AppExePath
-  #define AppExePath "..\dist\OddlyVoice-0.1.7-win-x64.exe"
+  #define AppExePath "..\dist\OddlyVoice-0.1.8-win-x64.exe"
 #endif
 #ifndef AppIconPath
   #define AppIconPath "..\assets\icons\app.ico"
@@ -17,7 +17,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "OddlyVoice-0.1.7-win-x64-setup"
+  #define OutputBaseFilename "OddlyVoice-0.1.8-win-x64-setup"
 #endif
 #ifndef ArchAllowed
   #define ArchAllowed "x64"
