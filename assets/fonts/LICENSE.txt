@@ -1,0 +1,16 @@
+OddlyVoice On-Demand Font Packs License Notice
+
+OddlyVoice does not bundle third-party font binaries inside the application executable.
+Users may optionally download the following free-for-commercial-use fonts on demand:
+
+1. MiSans (Xiaomi Inc. / 小米科技有限责任公司)
+   - Official download: https://cdn.cnbj1.fds.api.mi-img.com/vipmlmodel/font/MiSans/MiSans.zip
+   - Weights used: Regular (400), Medium (500), Semibold (600)
+
+2. HarmonyOS Sans SC (Huawei Device Co., Ltd. / 华为终端有限公司)
+   - Official download: https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip
+   - Weights used: Regular (400), Medium (500), Bold (700)
+
+3. OPPO Sans (Guangdong OPPO Mobile Telecommunications Corp., Ltd. / OPPO)
+   - Weights used: Regular (400), Medium (500), Bold (700)
+

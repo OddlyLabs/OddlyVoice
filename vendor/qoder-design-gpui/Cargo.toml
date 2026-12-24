@@ -1,0 +1,13 @@
+[package]
+name = "qoder-design-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT"
+description = "Native GPUI components and themes based on Qoder Design Kit"
+repository = "https://github.com/OddlyLabs/QoderDesign-GPUI"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+qoder-design-kit = { git = "https://github.com/OddlyLabs/QoderDesign.git", rev = "a87c9cd23be284f0a6d11ecf3f9a50c94ee2f7f1", features = ["icons"] }

@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="forest-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OVPP v1 插件开发指南 — OddlyVoice</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <meta name="description" content="OddlyVoice OVPP v1 开放标准语音插件开发文档：支持 openai-http、ws-stream、wyoming-tcp、wyoming-stdio，内置清单生成器。" />
+  <style>
+    :root,
+    :root[data-theme='forest-light'] {
+      color-scheme: light;
+      --q-shell: #f6f6f6;
+      --q-content: #ffffff;
+      --q-bg-elevated: #f9f9f9;
+      --q-bg-spotlight: #fafafa;
+      --q-text: #141414;
+      --q-text-secondary: #636261;
+      --q-text-tertiary: #797876;
+      --q-border-tertiary: #e6e6e6;
+      --q-border-secondary: #dddddd;
+      --q-sidebar-hover: rgba(0, 0, 0, 0.06);
+      --q-fill-tertiary: #f6f6f6;
+      --q-primary: #4b6f5a;
+      --q-primary-hover: #436651;
+      --q-primary-bg: #f2f4f2;
+      --q-primary-border: #d5dbd8;
+      --q-primary-text: #4b6f5a;
+      --q-action-fill: #4b6f5a;
+      --q-action-hover: #436651;
+      --q-action-text: #fdfdfd;
+      --q-success: #579b6e;
+      --q-success-bg: #ebf7f0;
+      --q-warning: #c88612;
+      --q-warning-bg: #fefbe8;
+      --q-code-bg: #f6f7f6;
+      --q-shadow-card: 0 1px 2px rgba(20, 20, 20, 0.04), 0 8px 24px rgba(20, 20, 20, 0.05);
+      --q-shadow-float: 0 4px 16px rgba(20, 20, 20, 0.08), 0 16px 40px rgba(20, 20, 20, 0.08);
+    }
+
+    :root[data-theme='forest-dark'] {
+      color-scheme: dark;
+      --q-shell: #242624;
+      --q-content: #191b1a;
+      --q-bg-elevated: #252825;
+      --q-bg-spotlight: #292e2a;
+      --q-text: #d9dcd9;
+      --q-text-secondary: #b3bab4;
+      --q-text-tertiary: #949d96;
+      --q-border-tertiary: #363c37;
+      --q-border-secondary: #404842;
+      --q-sidebar-hover: #3e433f;
+      --q-fill-tertiary: #252b26;
+      --q-primary: #4d9c61;
+      --q-primary-hover: #62ad78;
+      --q-primary-bg: #14261c;
+      --q-primary-border: #335942;
+      --q-primary-text: #8ee5a1;
+      --q-action-fill: #4d9c61;
+      --q-action-hover: #62ad78;
+      --q-action-text: #080807;
+      --q-success: #73cd94;
+      --q-success-bg: #14261c;
+      --q-warning: #faad14;
+      --q-warning-bg: #4a4019;
+      --q-code-bg: #1f2320;
+      --q-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 12px 28px rgba(0, 0, 0, 0.28);
+      --q-shadow-float: 0 8px 24px rgba(0, 0, 0, 0.36), 0 20px 48px rgba(0, 0, 0, 0.42);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--q-shell);
+      color: var(--q-text);
+      font-size: 14px;
+      line-height: 1.7;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .q-shell {
+      min-height: 100vh;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .q-topbar {
+      height: 46px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      max-width: 1260px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--q-text);
+      font-weight: 600;
+      font-size: 15px;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 1px 2px rgba(20, 20, 20, 0.08);
+    }
+    .brand-mark img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--q-primary-bg);
+      border: 1px solid var(--q-primary-border);
+      color: var(--q-primary-text);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid var(--q-border-tertiary);
+      background: var(--q-content);
+      color: var(--q-text);
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover { background: var(--q-bg-elevated); border-color: var(--q-border-secondary); }
+    .btn:focus-visible { outline: 2px solid var(--q-primary); outline-offset: 2px; }
+    .btn-primary {
+      background: var(--q-action-fill);
+      border-color: var(--q-action-fill);
+      color: var(--q-action-text);
+    }
+    .btn-primary:hover { background: var(--q-action-hover); border-color: var(--q-action-hover); }
+    .icon-btn { width: 32px; padding: 0; }
+
+    /* Qoder Workspace: Left Sidebar + Right Framed Content Panel */
+    .q-workspace {
+      flex: 1;
+      max-width: 1260px;
+      width: 100%;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 232px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+    }
+
+    .q-sidebar {
+      position: sticky;
+      top: 12px;
+      padding: 8px 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .side-group {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--q-text-tertiary);
+      padding: 10px 10px 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .side-link {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      color: var(--q-text-secondary);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .side-link:hover, .side-link.active {
+      background: var(--q-sidebar-hover);
+      color: var(--q-text);
+    }
+
+    .q-panel {
+      background: var(--q-content);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 12px;
+      box-shadow: var(--q-shadow-card);
+      padding: 40px 48px 56px;
+    }
+    .doc-inner {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+    h2 {
+      margin: 40px 0 12px;
+      padding-top: 24px;
+      border-top: 1px solid var(--q-border-tertiary);
+      font-size: 19px;
+      letter-spacing: -0.015em;
+    }
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    p { margin: 0 0 12px; color: var(--q-text-secondary); }
+    ul { margin: 0 0 14px; padding-left: 20px; color: var(--q-text-secondary); }
+    li { margin-bottom: 6px; }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      background: var(--q-primary-bg);
+      color: var(--q-primary-text);
+      padding: 1.5px 6px;
+      border-radius: 5px;
+    }
+
+    /* Callout */
+    .callout {
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--q-bg-elevated);
+      border: 1px solid var(--q-border-tertiary);
+      margin: 16px 0;
+      font-size: 13px;
+      color: var(--q-text-secondary);
+    }
+    .callout strong { color: var(--q-text); }
+
+    /* Table */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 10px;
+      margin: 14px 0 18px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--q-border-tertiary);
+      vertical-align: top;
+    }
+    th {
+      background: var(--q-bg-elevated);
+      font-weight: 600;
+      color: var(--q-text);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    td { color: var(--q-text-secondary); }
+
+    /* Code Block with Copy */
+    .code-box {
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 10px;
+      overflow: hidden;
+      margin: 12px 0 18px;
+      background: var(--q-code-bg);
+    }
+    .code-hd {
+      height: 36px;
+      padding: 0 12px;
+      background: var(--q-bg-elevated);
+      border-bottom: 1px solid var(--q-border-tertiary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--q-text-tertiary);
+    }
+    .copy-btn {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--q-border-tertiary);
+      background: var(--q-content);
+      color: var(--q-text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--q-text); border-color: var(--q-border-secondary); }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--q-text);
+    }
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      border-radius: 0;
+    }
+
+    /* Interactive Generator */
+    .gen-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin: 14px 0;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .field.full { grid-column: 1 / -1; }
+    .field label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--q-text-secondary);
+    }
+    .field input, .field select {
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--q-border-secondary);
+      background: var(--q-content);
+      color: var(--q-text);
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .field input:focus, .field select:focus {
+      outline: 2px solid var(--q-primary);
+      outline-offset: 1px;
+      border-color: var(--q-primary);
+    }
+
+    .mobile-dock { display: none; }
+
+    @media (max-width: 939px) {
+      .q-workspace { grid-template-columns: 1fr; }
+      .q-sidebar { display: none; }
+      .q-panel { padding: 28px 24px 44px; }
+    }
+    @media (max-width: 599px) {
+      .q-shell { padding: 0 0 84px; gap: 0; }
+      .q-panel { border-radius: 0; border-left: none; border-right: none; padding: 24px 18px 40px; }
+      .gen-grid { grid-template-columns: 1fr; }
+      .mobile-dock {
+        display: flex;
+        position: fixed;
+        left: 50%;
+        bottom: 14px;
+        transform: translateX(-50%);
+        max-width: 420px;
+        width: calc(100% - 28px);
+        background: var(--q-bg-spotlight);
+        border: 1px solid var(--q-border-tertiary);
+        border-radius: 22px;
+        padding: 4px;
+        box-shadow: var(--q-shadow-float);
+        justify-content: space-around;
+        z-index: 50;
+      }
+      .mobile-dock a {
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 12px;
+        border-radius: 18px;
+        color: var(--q-text-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+      }
+      .mobile-dock a.cta { background: var(--q-action-fill); color: var(--q-action-text); }
+    }
+  </style>
+</head>
+<body>
+  <div class="q-shell">
+    <header class="q-topbar">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <a class="brand" href="./index.html">
+          <span class="brand-mark" aria-hidden="true">
+            <img src="./favicon.svg" alt="" width="28" height="28" />
+          </span>
+          <span>OddlyVoice</span>
+        </a>
+        <span class="badge">OVPP v1 插件文档</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <a class="btn" href="./index.html">← 返回软件介绍</a>
+        <button class="btn icon-btn" id="themeToggle" type="button" aria-label="切换亮暗主题" title="切换亮暗主题">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="q-workspace">
+      <aside class="q-sidebar" aria-label="文档目录">
+        <div class="side-group">快速开始</div>
+        <a class="side-link active" href="#overview">协议概览</a>
+        <a class="side-link" href="#manifest">清单规范 (.ovp.json)</a>
+        <a class="side-link" href="#interpolation">模板插值与 JSONPath</a>
+        <div class="side-group">四种开放协议</div>
+        <a class="side-link" href="#openai-http">1. OpenAI HTTP</a>
+        <a class="side-link" href="#ws-stream">2. 流式 WebSocket</a>
+        <a class="side-link" href="#wyoming">3. Wyoming TCP / Stdio</a>
+        <div class="side-group">分发与工具</div>
+        <a class="side-link" href="#index-json">插件源目录 (index.json)</a>
+        <a class="side-link" href="#security">安全沙箱与性能调优</a>
+        <a class="side-link" href="#generator">交互式清单生成器</a>
+      </aside>
+
+      <main class="q-panel">
+        <div class="doc-inner">
+          <h1 id="overview">OddlyVoice 插件开发指南（OVPP v1）</h1>
+          <p>
+            OddlyVoice 采用「<strong>开放标准优先</strong>」架构：无需编译 DLL 或学习私有 SDK，只需编写一个 <code>.ovp.json</code> 清单文件（或配合任意语言的 Wyoming 脚本），即可将云端 API 或本地离线推理引擎无缝接入单渠道听写、多渠道悬停浮窗与 LLM 融合定稿。
+          </p>
+
+          <div class="callout">
+            在 <strong>插件管理 → 添加插件</strong> 中选择本地 <code>.ovp.json</code> 文件、粘贴 HTTPS 链接或订阅 <code>index.json</code> 插件源。安装后可在 <strong>已安装插件</strong> 中配置、测试和选用。
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>protocol 值</th>
+                  <th>通信形态</th>
+                  <th>流式上屏</th>
+                  <th>典型适用场景</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>system-speech</code></td>
+                  <td>操作系统内置离线语音引擎（仅内置模板）</td>
+                  <td>是</td>
+                  <td>Windows WinRT / macOS SFSpeech 原生离线听写</td>
+                </tr>
+                <tr>
+                  <td><code>openai-http</code></td>
+                  <td><code>POST multipart/form-data</code> (16kHz WAV)</td>
+                  <td>否（停录后返回）</td>
+                  <td>OpenAI、Groq、硅基流动、Whisper.cpp、FunASR HTTP</td>
+                </tr>
+                <tr>
+                  <td><code>ws-stream</code></td>
+                  <td>WebSocket 全双工（PCM16 / Base64 JSON）</td>
+                  <td>是（默认 40ms 分片）</td>
+                  <td>Deepgram、自建实时流式服务、OpenAI Realtime 桥接</td>
+                </tr>
+                <tr>
+                  <td><code>wyoming-tcp</code></td>
+                  <td>Home Assistant / Rhasspy Wyoming TCP</td>
+                  <td>是</td>
+                  <td><code>wyoming-faster-whisper</code>、<code>wyoming-sherpa-onnx</code>、Vosk</td>
+                </tr>
+                <tr>
+                  <td><code>wyoming-stdio</code></td>
+                  <td>本地子进程 Stdin/Stdout（Wyoming 协议）</td>
+                  <td>是（支持 <code>keepAlive</code>）</td>
+                  <td>Python / Go / Node / Rust 封装任意本地模型或自定义 SDK</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="manifest">清单规范（.ovp.json）</h2>
+          <p>每个插件是一个 UTF-8 编码的 JSON 文件（上限 512 KB），顶层字段如下：</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>字段</th><th>必填</th><th>说明</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>ovpp</code></td><td>是</td><td>协议版本号，当前固定为 <code>1</code>。</td></tr>
+                <tr><td><code>id</code></td><td>是</td><td>唯一标识（1–48 字符，小写字母/数字开头，仅允许 <code>a-z 0-9 - _</code>；不可使用 <code>multi</code> / <code>all</code> / <code>none</code>）。</td></tr>
+                <tr><td><code>name</code> / <code>shortName</code></td><td>是 / 否</td><td>完整展示名与浮窗短名（建议 2–6 字）。</td></tr>
+                <tr><td><code>requiresLogin</code></td><td>否</td><td>布尔值（默认 <code>false</code>）；设为 <code>true</code> 时在列表与浮窗展示「需登录」徽章。</td></tr>
+                <tr><td><code>permissions</code></td><td>是</td><td><code>domains</code>：允许访问的域名白名单（支持 <code>*.example.com</code>）；<code>localExec</code>：<code>wyoming-stdio</code> 必须设为 <code>true</code>。</td></tr>
+                <tr><td><code>configSchema</code></td><td>否</td><td>声明用户配置表单项，支持 <code>type</code> 为 <code>text</code> / <code>secret</code> / <code>url</code> / <code>number</code>，自动渲染到设置抽屉。</td></tr>
+                <tr><td><code>transport</code></td><td>是</td><td>具体传输协议配置（由 <code>protocol</code> 字段区分）。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="interpolation">模板插值与 JSONPath 提取</h2>
+          <ul>
+            <li><strong>配置插值</strong>：在 URL、Headers、参数中使用 <code>{{config.&lt;key&gt;}}</code> 引用用户在 <code>configSchema</code> 填写的值；未填写的可选字段自动替换为空字符串。</li>
+            <li><strong>请求唯一 ID</strong>：使用 <code>{{uuid}}</code> 为每次听写会话生成全新的 UUID v4。</li>
+            <li><strong>极简 JSONPath</strong>：支持点分路径与数组下标，例如 <code>text</code>、<code>channel.alternatives.0.transcript</code>、<code>$.data.result</code>，自动兼容字符串、数字与布尔值（如 <code>is_final</code> → <code>"true"</code> / <code>"false"</code>）。</li>
+          </ul>
+
+          <h2 id="openai-http">1. OpenAI HTTP 示例（Groq Whisper）</h2>
+          <div class="code-box">
+            <div class="code-hd"><span>groq-whisper.ovp.json</span><button class="copy-btn" type="button">复制</button></div>
+            <pre><code>{
+  "ovpp": 1,
+  "id": "groq-whisper",
+  "name": "Groq Whisper Large v3 Turbo",
+  "shortName": "Groq",
+  "version": "1.0.0",
+  "description": "使用 Groq 官方 OpenAI 兼容语音转写接口，延迟极低。",
+  "tags": ["开放标准", "OpenAI API"],
+  "icon": "bolt",
+  "permissions": { "domains": ["api.groq.com"], "localExec": false },
+  "configSchema": [
+    { "key": "apiKey", "label": "Groq API Key", "type": "secret", "required": true },
+    { "key": "model", "label": "模型名称", "type": "text", "default": "whisper-large-v3-turbo", "required": true },
+    { "key": "language", "label": "语言", "type": "text", "default": "zh" }
+  ],
+  "transport": {
+    "protocol": "openai-http",
+    "url": "https://api.groq.com/openai/v1/audio/transcriptions",
+    "apiKey": "{{config.apiKey}}",
+    "model": "{{config.model}}",
+    "language": "{{config.language}}",
+    "textPath": "text"
+  }
+}</code></pre>
+          </div>
+
+          <h2 id="ws-stream">2. 流式 WebSocket 示例（Deepgram Nova-2）</h2>
+          <p>支持 <code>audioMode: "binary-pcm"</code>（16kHz / 16-bit LE / Mono）或 <code>"json-base64"</code>（配合 <code>audioTemplate</code> 中的 <code>{{audio}}</code>）。对于按句返回 <code>is_final: true</code> 的服务，开启 <code>"commitOnFinal": true</code> 可连续拼接多句不断流。</p>
+          <div class="code-box">
+            <div class="code-hd"><span>deepgram-nova2.ovp.json</span><button class="copy-btn" type="button">复制</button></div>
+            <pre><code>{
+  "ovpp": 1,
+  "id": "deepgram-nova2",
+  "name": "Deepgram Nova-2（流式）",
+  "shortName": "Deepgram",
+  "version": "1.0.0",
+  "permissions": { "domains": ["api.deepgram.com"], "localExec": false },
+  "configSchema": [
+    { "key": "apiKey", "label": "Deepgram API Key", "type": "secret", "required": true },
+    { "key": "language", "label": "语言代码", "type": "text", "default": "zh-CN" }
+  ],
+  "transport": {
+    "protocol": "ws-stream",
+    "url": "wss://api.deepgram.com/v1/listen?model=nova-2&amp;language={{config.language}}&amp;encoding=linear16&amp;sample_rate=16000&amp;interim_results=true",
+    "headers": { "Authorization": "Token {{config.apiKey}}" },
+    "audioMode": "binary-pcm",
+    "chunkMs": 40,
+    "endMessage": "{\"type\":\"CloseStream\"}",
+    "typePath": "is_final",
+    "partialType": "false",
+    "finalType": "true",
+    "partialPath": "channel.alternatives.0.transcript",
+    "finalPath": "channel.alternatives.0.transcript",
+    "commitOnFinal": true
+  }
+}</code></pre>
+          </div>
+
+          <h2 id="wyoming">3. Wyoming TCP 与 Stdio（本地离线模型与常驻封装）</h2>
+          <p>如果你有 Python / Go / Rust 本地模型脚本或自定义 SDK，只需实现标准 Wyoming 的 <code>describe</code> / <code>transcribe</code> / <code>audio-start</code> / <code>audio-chunk</code> / <code>audio-stop</code> 事件即可；在清单中开启 <code>"keepAlive": true</code> 后，OddlyVoice 会在应用启动与切换渠道时自动后台预热并常驻复用子进程（Windows 无黑窗、零端口冲突），且单轮逻辑报错（如未检测到语音）不会误杀常驻进程。</p>
+          <div class="callout">
+            <strong>开发铁律：</strong><code>wyoming-stdio</code> 插件的 <code>stdout</code> 必须 100% 仅输出合法 Wyoming JSON 行，严禁向 <code>stdout</code> 打印日志或进度条（日志一律写 <code>stderr</code>），每次写出后立即 <code>flush()</code>，并在读到 <code>stdin</code> EOF 时退出。更完整的线协议、帧对齐与性能调优手册见仓库内 <code>docs/PLUGIN_DEVELOPMENT.md</code>。
+          </div>
+          <div class="code-box">
+            <div class="code-hd"><span>wyoming_plugin.py（支持 keepAlive 多轮复用的零依赖示例）</span><button class="copy-btn" type="button">复制</button></div>
+            <pre><code>import json, sys
+
+def read_exact(n):
+    buf = bytearray()
+    while len(buf) &lt; n:
+        c = sys.stdin.buffer.read(n - len(buf))
+        if not c: raise EOFError()
+        buf.extend(c)
+    return bytes(buf)
+
+def read_event():
+    line = sys.stdin.buffer.readline()
+    if not line: return None, {}, b""
+    hdr = json.loads(line.decode("utf-8"))
+    data = hdr.get("data") or {}
+    dlen = int(hdr.get("data_length", 0))
+    if dlen &gt; 0: data = json.loads(read_exact(dlen).decode("utf-8"))
+    plen = int(hdr.get("payload_length", 0))
+    return hdr, data, (read_exact(plen) if plen &gt; 0 else b"")
+
+def write_event(t, data):
+    sys.stdout.buffer.write((json.dumps({"type": t, "data": data}, ensure_ascii=False) + "\n").encode())
+    sys.stdout.buffer.flush()
+
+pcm = bytearray()
+while True:
+    try:
+        hdr, data, payload = read_event()
+    except EOFError:
+        break
+    if hdr is None: break
+    k = hdr.get("type")
+    if k == "describe":
+        write_event("info", {"asr": [{"name": "my-local-asr"}]})
+    elif k == "audio-start":
+        pcm.clear()
+    elif k == "audio-chunk":
+        pcm.extend(payload)
+        write_event("transcript-chunk", {"text": f"已接收 {len(pcm)/32000:.1f}s…"})
+    elif k == "audio-stop":
+        write_event("transcript", {"text": f"识别完成（{len(pcm)/32000:.2f}s）"})
+        pcm.clear()</code></pre>
+          </div>
+
+          <h2 id="index-json">插件源目录（index.json）</h2>
+          <p>你可以把多个 <code>.ovp.json</code> 托管在静态站点或 GitHub 仓库中，再提供一个 <code>index.json</code> 供用户一键订阅与批量安装：</p>
+          <div class="code-box">
+            <div class="code-hd"><span>index.json</span><button class="copy-btn" type="button">复制</button></div>
+            <pre><code>{
+  "ovppIndex": 1,
+  "name": "我的语音插件源",
+  "description": "个人维护的开放标准 ASR 插件集合",
+  "plugins": [
+    {
+      "id": "groq-whisper",
+      "name": "Groq Whisper Large v3",
+      "shortName": "Groq",
+      "version": "1.0.0",
+      "protocol": "openai-http",
+      "description": "超快云端 Whisper 接口",
+      "url": "https://example.com/plugins/groq-whisper.ovp.json",
+      "sha256": "可选：64 位十六进制校验和"
+    }
+  ]
+}</code></pre>
+          </div>
+
+          <h2 id="security">安全沙箱与低延迟最佳实践</h2>
+          <ul>
+            <li><strong>域名白名单强校验</strong>：仅允许精确匹配或子域名通配（<code>*.example.com</code>），拒绝伪造后缀（如 <code>evil-api.openai.com</code>），HTTP 重定向后的最终 Host 同样强制复检。</li>
+            <li><strong>远程拉取限 HTTPS</strong>：URL 导入与插件源订阅仅允许 <code>https://</code>（本机调试允许 <code>http://127.0.0.1</code> / <code>localhost</code>）。</li>
+            <li><strong>分阶段智能超时</strong>：录音进行中宿主放宽至 <code>120s</code> 静默宽限（兼容非流式本地模型）；收到 <code>audio-stop</code> / <code>endMessage</code> 后严格执行 <code>15s</code> 定稿限时。</li>
+            <li><strong>低延迟调优</strong>：本地常驻插件优先使用 <code>wyoming-stdio</code> + <code>keepAlive: true</code>（应用启动即自动预热）；需要 20ms Opus 帧对齐或追求极致延迟时设 <code>chunkMs: 20</code>；<code>ws-stream</code> 若 URL 不含 <code>{{uuid}}</code> 会在按下热键瞬间自动 <code>prewarm</code> 握手；插件内部网络客户端应全局复用并开启 <code>TCP_NODELAY</code>。</li>
+          </ul>
+
+          <h2 id="generator">交互式 .ovp.json 清单生成器</h2>
+          <p>填写下方基本信息即可实时生成符合 OVPP v1 规范的插件清单，支持一键复制或直接下载导入 OddlyVoice。</p>
+          <div class="gen-grid">
+            <div class="field">
+              <label for="gProto">传输协议 (protocol)</label>
+              <select id="gProto">
+                <option value="openai-http">openai-http（OpenAI 兼容 HTTP）</option>
+                <option value="ws-stream">ws-stream（流式 WebSocket）</option>
+                <option value="wyoming-tcp">wyoming-tcp（Wyoming TCP 服务）</option>
+                <option value="wyoming-stdio">wyoming-stdio（本地子进程）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gId">插件 ID（小写字母/数字/-/_）</label>
+              <input id="gId" type="text" value="my-custom-asr" />
+            </div>
+            <div class="field">
+              <label for="gName">显示名称</label>
+              <input id="gName" type="text" value="我的自定义语音引擎" />
+            </div>
+            <div class="field">
+              <label for="gShort">短名称（浮窗展示）</label>
+              <input id="gShort" type="text" value="自定义" />
+            </div>
+            <div class="field full">
+              <label for="gEndpoint" id="gEndpointLabel">接口地址 / 主机端口 / 本地命令</label>
+              <input id="gEndpoint" type="text" value="https://api.example.com/v1/audio/transcriptions" />
+            </div>
+            <div class="field full" id="gArgsWrap" style="display:none;">
+              <label for="gArgs">启动参数 args（每行一个参数，或逗号分隔；支持含空格路径）</label>
+              <input id="gArgs" type="text" value="-u, wyoming_plugin.py" />
+            </div>
+            <div class="field full" id="gDomainsWrap">
+              <label for="gDomains">允许域名白名单（逗号分隔）</label>
+              <input id="gDomains" type="text" value="api.example.com" />
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:10px;">
+            <button class="btn btn-primary" id="btnDownload" type="button">下载 .ovp.json</button>
+            <button class="btn" id="btnCopyGen" type="button">复制生成的 JSON</button>
+          </div>
+          <div class="code-box">
+            <div class="code-hd"><span id="genFileName">my-custom-asr.ovp.json</span><span id="genValid" style="color:var(--q-success);">OVPP v1 校验通过</span></div>
+            <pre><code id="genOut"></code></pre>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <nav class="mobile-dock" aria-label="移动端文档导航">
+    <a href="./index.html">介绍</a>
+    <a href="#manifest">规范</a>
+    <a href="#openai-http">示例</a>
+    <a class="cta" href="#generator">生成器</a>
+  </nav>
+
+  <script>
+    const root = document.documentElement;
+    const saved = localStorage.getItem('ov-theme');
+    if (saved === 'forest-dark' || saved === 'forest-light') {
+      root.setAttribute('data-theme', saved);
+    }
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'forest-dark' ? 'forest-light' : 'forest-dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('ov-theme', next);
+    });
+
+    // 代码块复制
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.code-box').querySelector('pre').innerText;
+        try {
+          await navigator.clipboard.writeText(code);
+          const old = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(() => (btn.textContent = old), 1500);
+        } catch {}
+      });
+    });
+
+    // 交互式清单生成器
+    const RESERVED_IDS = new Set([
+      'multi', 'all', 'none', 'system-speech', 'openai-whisper', 'local-whisper', 'wyoming-local',
+    ]);
+    const ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+    const els = {
+      proto: document.getElementById('gProto'),
+      id: document.getElementById('gId'),
+      name: document.getElementById('gName'),
+      short: document.getElementById('gShort'),
+      endpoint: document.getElementById('gEndpoint'),
+      endpointLabel: document.getElementById('gEndpointLabel'),
+      args: document.getElementById('gArgs'),
+      argsWrap: document.getElementById('gArgsWrap'),
+      domains: document.getElementById('gDomains'),
+      domainsWrap: document.getElementById('gDomainsWrap'),
+      out: document.getElementById('genOut'),
+      file: document.getElementById('genFileName'),
+      valid: document.getElementById('genValid'),
+    };
+
+    const presets = {
+      'openai-http': {
+        label: '转写接口 URL（https:// 或本机 http://）',
+        ep: 'https://api.example.com/v1/audio/transcriptions',
+        args: '',
+        dom: 'api.example.com',
+      },
+      'ws-stream': {
+        label: 'WebSocket 接口 URL（wss:// 或本机 ws://）',
+        ep: 'wss://asr.example.com/v1/stream',
+        args: '',
+        dom: 'asr.example.com',
+      },
+      'wyoming-tcp': {
+        label: '主机与端口（如 127.0.0.1:10300 或 [::1]:10300）',
+        ep: '127.0.0.1:10300',
+        args: '',
+        dom: '127.0.0.1, localhost',
+      },
+      'wyoming-stdio': {
+        label: '可执行程序 command（支持含空格路径或 {{config.*}}）',
+        ep: 'python3',
+        args: '-u, wyoming_plugin.py',
+        dom: '',
+      },
+    };
+
+    function parseHostPort(raw) {
+      const s = raw.trim();
+      if (!s) return { host: '127.0.0.1', port: '10300' };
+      const v6 = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+      if (v6) {
+        return { host: v6[1], port: v6[2] || '10300' };
+      }
+      const lastColon = s.lastIndexOf(':');
+      if (lastColon > 0 && s.indexOf(':') === lastColon) {
+        return {
+          host: s.slice(0, lastColon).trim() || '127.0.0.1',
+          port: s.slice(lastColon + 1).trim() || '10300',
+        };
+      }
+      return { host: s, port: '10300' };
+    }
+
+    function syncProtoUi() {
+      const proto = els.proto.value;
+      const isStdio = proto === 'wyoming-stdio';
+      els.endpointLabel.textContent = presets[proto].label;
+      els.argsWrap.style.display = isStdio ? '' : 'none';
+      els.domainsWrap.style.display = isStdio ? 'none' : '';
+    }
+
+    els.proto.addEventListener('change', () => {
+      const p = presets[els.proto.value];
+      els.endpoint.value = p.ep;
+      els.args.value = p.args;
+      els.domains.value = p.dom;
+      syncProtoUi();
+      renderGen();
+    });
+
+    function buildManifest() {
+      const proto = els.proto.value;
+      const rawId = els.id.value.trim().toLowerCase();
+      const id = rawId || 'my-custom-asr';
+      const domains = els.domains.value.split(',').map((s) => s.trim()).filter(Boolean);
+      const isStdio = proto === 'wyoming-stdio';
+      let transport;
+      let configSchema = [];
+
+      if (proto === 'openai-http') {
+        configSchema = [
+          { key: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { key: 'model', label: '模型名称', type: 'text', default: 'whisper-1', required: true },
+        ];
+        transport = {
+          protocol: 'openai-http',
+          url: els.endpoint.value.trim(),
+          apiKey: '{{config.apiKey}}',
+          model: '{{config.model}}',
+          textPath: 'text',
+        };
+      } else if (proto === 'ws-stream') {
+        configSchema = [{ key: 'apiKey', label: 'API Key', type: 'secret', required: true }];
+        transport = {
+          protocol: 'ws-stream',
+          url: els.endpoint.value.trim(),
+          headers: { Authorization: 'Bearer {{config.apiKey}}' },
+          audioMode: 'binary-pcm',
+          chunkMs: 40,
+          endMessage: '{"type":"eof"}',
+          typePath: 'type',
+          partialType: 'partial',
+          finalType: 'final',
+          partialPath: 'text',
+          finalPath: 'text',
+        };
+      } else if (proto === 'wyoming-tcp') {
+        const { host, port } = parseHostPort(els.endpoint.value);
+        transport = {
+          protocol: 'wyoming-tcp',
+          host,
+          port,
+          language: 'zh',
+          chunkMs: 40,
+        };
+      } else {
+        const command = els.endpoint.value.trim() || 'python3';
+        const args = els.args.value
+          .split(/[\r\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        transport = {
+          protocol: 'wyoming-stdio',
+          command,
+          args,
+          language: 'zh',
+          chunkMs: 40,
+          keepAlive: true,
+        };
+      }
+
+      return {
+        id,
+        manifest: {
+          ovpp: 1,
+          id,
+          name: els.name.value.trim() || '自定义语音插件',
+          shortName: els.short.value.trim() || '自定义',
+          version: '1.0.0',
+          description: '通过 OVPP v1 开放标准接入的语音识别插件。',
+          permissions: { domains: isStdio ? [] : domains, localExec: isStdio },
+          configSchema,
+          transport,
+        },
+      };
+    }
+
+    function renderGen() {
+      const { id, manifest } = buildManifest();
+      els.file.textContent = `${id}.ovp.json`;
+      els.out.textContent = JSON.stringify(manifest, null, 2);
+      let err = '';
+      if (!ID_RE.test(id)) {
+        err = '插件 ID 必须以小写字母或数字开头，长度 1–48，仅含 a-z 0-9 - _';
+      } else if (RESERVED_IDS.has(id)) {
+        err = `插件 ID "${id}" 为系统保留字`;
+      } else if (!manifest.permissions.localExec && manifest.permissions.domains.length === 0) {
+        err = '网络插件需至少填写一个允许域名';
+      }
+      els.valid.textContent = err || 'OVPP v1 校验通过';
+      els.valid.style.color = err ? 'var(--q-warning)' : 'var(--q-success)';
+    }
+
+    [els.proto, els.id, els.name, els.short, els.endpoint, els.args, els.domains]
+      .forEach((el) => el.addEventListener('input', renderGen));
+    syncProtoUi();
+    renderGen();
+
+    document.getElementById('btnCopyGen').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(els.out.textContent);
+        const btn = document.getElementById('btnCopyGen');
+        btn.textContent = '已复制';
+        setTimeout(() => (btn.textContent = '复制生成的 JSON'), 1500);
+      } catch {}
+    });
+
+    document.getElementById('btnDownload').addEventListener('click', () => {
+      const { id, manifest } = buildManifest();
+      const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${id}.ovp.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,48 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows portable app
+    runs-on: windows-latest
+    env:
+      ODDLYVOICE_UPDATE_PUBLIC_KEYS: ${{ vars.ODDLYVOICE_UPDATE_PUBLIC_KEYS }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Build portable executable and update manifest
+        shell: pwsh
+        run: ./scripts/build-single-exe.ps1 -ExpectedTag $env:GITHUB_REF_NAME -DownloadBaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download"
+      - name: Sign release manifest
+        shell: pwsh
+        env:
+          ODDLYVOICE_SIGNING_KEY: ${{ secrets.ODDLYVOICE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ODDLYVOICE_SIGNING_KEY)) {
+            Write-Host "ODDLYVOICE_SIGNING_KEY is not configured; publishing SHA-256 manifest without Ed25519 signature."
+          } else {
+            node scripts/sign-update.mjs dist/latest.json
+          }
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/OddlyVoice-*-win-*.exe
+            dist/latest.json

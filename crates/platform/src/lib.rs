@@ -1,0 +1,350 @@
+//! 平台相关能力：全局键鼠钩子、模拟输入/粘贴、输入位置检测、系统音量压低、开机自启、浮窗控制与本地密钥保护
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as imp;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+use win as imp;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod mac;
+#[cfg(not(any(windows, target_os = "macos")))]
+use mac as imp;
+
+pub use imp::{
+    FrontApp, acquire_single_instance, autostart_status, caret, caret_fast,
+    configure_overlay_window, copy_to_clipboard, cursor_monitor_work_area, cursor_pos, front_app,
+    has_input_target, hide_window, inject_key, inject_key_tap, invalidate_window,
+    hooks_ready, monitor_work_area_for_point, open_folder, open_url, paste_checked, pick_plugin_file,
+    pick_plugin_files, position_window, protect_secret, reconcile_autostart,
+    release_single_instance, secure_input, set_autostart_checked, set_mouse_click_listener,
+    set_mouse_click_watch, set_mouse_hook_needed, show_window, start_hook, stop_hook,
+    unprotect_secret, volume_duck, volume_restore, volume_restore_sync,
+};
+
+/// 开机自启时附加给可执行文件的启动参数，用于识别由系统登录触发的启动。
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+pub fn autostart_enabled() -> bool {
+    autostart_status().unwrap_or(false)
+}
+
+pub fn set_autostart(enable: bool) -> bool {
+    set_autostart_checked(enable).is_ok()
+}
+
+pub const CTRL: u8 = 1;
+pub const ALT: u8 = 2;
+pub const SHIFT: u8 = 4;
+pub const META: u8 = 8;
+pub const FN: u8 = 16;
+
+/// 鼠标按键虚拟键码（与键盘键码分离）
+pub const MOUSE_MIDDLE: u32 = 0x1004;
+pub const MOUSE_X1: u32 = 0x1005;
+pub const MOUSE_X2: u32 = 0x1006;
+
+pub fn is_mouse_button(code: u32) -> bool {
+    matches!(code, MOUSE_MIDDLE | MOUSE_X1 | MOUSE_X2)
+}
+
+/// 校验外链 URL 是否为安全的 http/https 地址且不含控制字符
+pub fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Down,
+    Up,
+    /// 修饰键状态变化，true 为按下
+    Modifier(bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyEvent {
+    pub kind: KeyKind,
+    /// 平台原生键码（Windows VK / macOS virtual keycode / MOUSE_*）
+    pub code: u32,
+    /// 事件发生时按住的修饰键位掩码（CTRL|ALT|SHIFT|META|FN）
+    pub mods: u8,
+    pub repeat: bool,
+    /// 按键产生的字符（仅 Down 事件，用于显示快捷键名）
+    pub chars: Option<String>,
+}
+
+/// 返回 true 表示吞掉该键鼠事件
+pub type HookFn = Box<dyn FnMut(&KeyEvent) -> bool + Send>;
+
+/// 全局鼠标左/右键点击观察回调（仅监听不拦截，坐标为屏幕物理像素）
+pub type MouseClickFn = Box<dyn Fn(i32, i32) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Special {
+    Escape,
+    Enter,
+    Tab,
+    Up,
+    Down,
+    Digit(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    /// 已成功上屏
+    Pasted,
+    /// 检测到无输入焦点（或目标为更高权限窗口无法注入按键）：已复制到剪贴板
+    CopiedNoTarget,
+    /// 剪贴板与按键注入均未能完成。
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub scale: f64,
+}
+
+pub use imp::keys::{hold_keys, is_function_key, modifier, special};
+
+/// 长按说话预设修饰键
+pub struct HoldKey {
+    pub id: &'static str,
+    pub code: u32,
+    pub name: &'static str,
+}
+
+pub fn key_name(e: &KeyEvent) -> String {
+    match e.code {
+        MOUSE_MIDDLE => return "鼠标中键".into(),
+        MOUSE_X1 => return "鼠标侧键（后退）".into(),
+        MOUSE_X2 => return "鼠标侧键（前进）".into(),
+        _ => {}
+    }
+    if let Some((_, n)) = modifier(e.code) {
+        return n.into();
+    }
+    imp::keys::special_name(e.code)
+        .map(String::from)
+        .or_else(|| {
+            e.chars.as_ref().and_then(|c| {
+                let cleaned: String = c
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .to_uppercase();
+                (!cleaned.is_empty()).then_some(cleaned)
+            })
+        })
+        .unwrap_or_else(|| format!("#{}", e.code))
+}
+
+/// 修饰键前缀，如 `Ctrl+Alt+` / `⌃⌥`
+pub fn mods_prefix(m: u8) -> String {
+    let mut s = String::new();
+    let table: &[(u8, &str)] = if cfg!(target_os = "macos") {
+        &[(CTRL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (META, "⌘")]
+    } else {
+        &[(CTRL, "Ctrl+"), (ALT, "Alt+"), (SHIFT, "Shift+"), (META, "Win+")]
+    };
+    for (f, n) in table {
+        if m & f != 0 {
+            s.push_str(n);
+        }
+    }
+    s
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// true：物理像素（Windows）；false：逻辑点（macOS）
+    pub physical: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicStatus {
+    Granted,
+    Denied,
+    Undetermined,
+}
+
+/// 系统权限（Windows 无需授权，恒为已授权）
+pub mod perm {
+    pub use crate::imp::perm::*;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputTarget {
+    window: isize,
+    focus: isize,
+    thread: u32,
+}
+
+/// 仅允许在开始录音时的窗口和焦点控件内修订文本。中断后即使焦点切回也不再退格。
+pub struct Typer {
+    target: Option<InputTarget>,
+    typed: String,
+}
+
+impl Default for Typer {
+    fn default() -> Self {
+        Self {
+            target: imp::input_target(),
+            typed: String::new(),
+        }
+    }
+}
+
+impl Typer {
+    pub fn update(&mut self, text: &str) -> bool {
+        self.update_with(text, imp::input_target, imp::edit_text)
+    }
+
+    fn update_with(
+        &mut self,
+        text: &str,
+        current: impl FnOnce() -> Option<InputTarget>,
+        send: impl FnOnce(InputTarget, usize, &str) -> bool,
+    ) -> bool {
+        let Some(original) = self.target else {
+            return false;
+        };
+        if self.typed == text {
+            return true;
+        }
+        if current() != Some(original) {
+            self.target = None;
+            return false;
+        }
+        // 使用 UTF-8 字节边界借用新后缀，避免每个临时结果都创建两份字符数组。
+        let common = self
+            .typed
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        let remove = self.typed[common..].chars().filter(|c| *c != '\r').count();
+        if !send(original, remove, &text[common..]) {
+            self.target = None;
+            return false;
+        }
+        self.typed.truncate(common);
+        self.typed.push_str(&text[common..]);
+        true
+    }
+
+    pub fn finish(&mut self) {
+        self.target = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_stops_on_focus_change_or_partial_injection() {
+        let original = InputTarget {
+            window: 1,
+            focus: 2,
+            thread: 3,
+        };
+        for current in [
+            None,
+            Some(InputTarget {
+                window: 4,
+                ..original
+            }),
+            Some(InputTarget {
+                focus: 4,
+                ..original
+            }),
+            Some(original),
+        ] {
+            let mut typer = Typer {
+                target: Some(original),
+                typed: "公园散步".into(),
+            };
+            assert!(!typer.update_with(
+                "公园走走",
+                || current,
+                |_, n, tail| {
+                    assert_eq!(current, Some(original));
+                    assert_eq!((n, tail), (2, "走走"));
+                    false
+                }
+            ));
+            assert!(!typer.update_with(
+                "定稿",
+                || Some(original),
+                |_, _, _| panic!("must not resume")
+            ));
+            assert_eq!(typer.typed, "公园散步");
+        }
+    }
+
+    #[test]
+    fn streaming_only_replaces_the_changed_suffix_once() {
+        let target = InputTarget {
+            window: 1,
+            focus: 2,
+            thread: 3,
+        };
+        let mut typer = Typer {
+            target: Some(target),
+            typed: "你好🌏".into(),
+        };
+        assert!(typer.update_with(
+            "你好世界",
+            || Some(target),
+            |_, n, tail| (n, tail) == (1, "世界")
+        ));
+        assert!(typer.update_with("你好世界", || Some(target), |_, _, _| panic!()));
+    }
+
+    #[test]
+    fn key_name_ignores_nul_and_control_characters() {
+        let ev = KeyEvent {
+            kind: KeyKind::Down,
+            code: 0xBE,
+            mods: 0,
+            repeat: false,
+            chars: Some("\0\r\n".into()),
+        };
+        assert_eq!(key_name(&ev), "#190");
+
+        let printable = KeyEvent {
+            kind: KeyKind::Down,
+            code: 0x41,
+            mods: 0,
+            repeat: false,
+            chars: Some("a".into()),
+        };
+        assert_eq!(key_name(&printable), "A");
+    }
+
+    #[test]
+    fn safe_http_url_rejects_non_http_and_control_chars() {
+        assert!(is_safe_http_url("https://github.com/OddlyLabs/OddlyVoice"));
+        assert!(is_safe_http_url("http://127.0.0.1:8080/test"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_http_url("ms-msdt:/id"));
+        assert!(!is_safe_http_url("https://example.com/\nfoo"));
+    }
+}

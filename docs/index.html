@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="forest-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OddlyVoice — 静谧、极速、开放标准的桌面语音听写工作台</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <meta name="description" content="OddlyVoice 是一款采用 Qoder 设计语言的开源桌面语音听写软件：按住悬停松手即选、多渠道并行识别、LLM 融合定稿与 OVPP v1 开放标准插件生态。" />
+  <style>
+    /* Qoder Design Tokens — forest-light (默认) & forest-dark */
+    :root,
+    :root[data-theme='forest-light'] {
+      color-scheme: light;
+      --q-shell: #f6f6f6;
+      --q-content: #ffffff;
+      --q-bg-elevated: #f9f9f9;
+      --q-bg-spotlight: #fafafa;
+      --q-text: #141414;
+      --q-text-secondary: #636261;
+      --q-text-tertiary: #797876;
+      --q-border-tertiary: #e6e6e6;
+      --q-border-secondary: #dddddd;
+      --q-sidebar-hover: rgba(0, 0, 0, 0.06);
+      --q-fill-tertiary: #f6f6f6;
+      --q-fill-quaternary: #fcfcfc;
+      --q-primary: #4b6f5a;
+      --q-primary-hover: #436651;
+      --q-primary-active: #3a5747;
+      --q-primary-bg: #f2f4f2;
+      --q-primary-border: #d5dbd8;
+      --q-primary-text: #4b6f5a;
+      --q-action-fill: #4b6f5a;
+      --q-action-hover: #436651;
+      --q-action-text: #fdfdfd;
+      --q-success: #579b6e;
+      --q-success-bg: #ebf7f0;
+      --q-info: #3b81e9;
+      --q-info-bg: #e9f6fe;
+      --q-shadow-card: 0 1px 2px rgba(20, 20, 20, 0.04), 0 8px 24px rgba(20, 20, 20, 0.05);
+      --q-shadow-float: 0 4px 16px rgba(20, 20, 20, 0.08), 0 16px 40px rgba(20, 20, 20, 0.08);
+    }
+
+    :root[data-theme='forest-dark'] {
+      color-scheme: dark;
+      --q-shell: #242624;
+      --q-content: #191b1a;
+      --q-bg-elevated: #252825;
+      --q-bg-spotlight: #292e2a;
+      --q-text: #d9dcd9;
+      --q-text-secondary: #b3bab4;
+      --q-text-tertiary: #949d96;
+      --q-border-tertiary: #363c37;
+      --q-border-secondary: #404842;
+      --q-sidebar-hover: #3e433f;
+      --q-fill-tertiary: #252b26;
+      --q-fill-quaternary: #212622;
+      --q-primary: #4d9c61;
+      --q-primary-hover: #62ad78;
+      --q-primary-active: #428955;
+      --q-primary-bg: #14261c;
+      --q-primary-border: #335942;
+      --q-primary-text: #8ee5a1;
+      --q-action-fill: #4d9c61;
+      --q-action-hover: #62ad78;
+      --q-action-text: #080807;
+      --q-success: #73cd94;
+      --q-success-bg: #14261c;
+      --q-info: #0b83f1;
+      --q-info-bg: #1a2838;
+      --q-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 12px 28px rgba(0, 0, 0, 0.28);
+      --q-shadow-float: 0 8px 24px rgba(0, 0, 0, 0.36), 0 20px 48px rgba(0, 0, 0, 0.42);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--q-shell);
+      color: var(--q-text);
+      font-size: 14px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Qoder 外壳：shell 背景 + 8px 留白 + 12px 圆角 Framed Content 面板 */
+    .q-shell {
+      min-height: 100vh;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .q-topbar {
+      height: 48px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--q-text);
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 1px 2px rgba(20, 20, 20, 0.08);
+    }
+    .brand-mark img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .top-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .nav-link {
+      text-decoration: none;
+      color: var(--q-text-secondary);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .nav-link:hover, .nav-link.active {
+      background: var(--q-sidebar-hover);
+      color: var(--q-text);
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid var(--q-border-tertiary);
+      background: var(--q-content);
+      color: var(--q-text);
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+    }
+    .btn:hover { background: var(--q-bg-elevated); border-color: var(--q-border-secondary); }
+    .btn:focus-visible { outline: 2px solid var(--q-primary); outline-offset: 2px; }
+    .btn-primary {
+      background: var(--q-action-fill);
+      border-color: var(--q-action-fill);
+      color: var(--q-action-text);
+    }
+    .btn-primary:hover {
+      background: var(--q-action-hover);
+      border-color: var(--q-action-hover);
+    }
+    .btn-lg { height: 40px; padding: 0 18px; font-size: 14px; border-radius: 10px; }
+    .icon-btn {
+      width: 34px;
+      padding: 0;
+    }
+
+    .q-panel {
+      flex: 1;
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+      background: var(--q-content);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 12px;
+      box-shadow: var(--q-shadow-card);
+      overflow: hidden;
+    }
+
+    .section {
+      padding: 64px 48px;
+      border-bottom: 1px solid var(--q-border-tertiary);
+    }
+    .section:last-child { border-bottom: none; }
+
+    /* Hero */
+    .hero {
+      padding: 72px 48px 64px;
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 44px;
+      align-items: center;
+      border-bottom: 1px solid var(--q-border-tertiary);
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 999px;
+      background: var(--q-primary-bg);
+      border: 1px solid var(--q-primary-border);
+      color: var(--q-primary-text);
+      font-size: 12px;
+      font-weight: 500;
+      margin-bottom: 16px;
+    }
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: 38px;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+    }
+    .hero p.lead {
+      margin: 0 0 24px;
+      font-size: 15px;
+      color: var(--q-text-secondary);
+      max-width: 480px;
+    }
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 12.5px;
+      color: var(--q-text-tertiary);
+    }
+    .hero-meta span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* 交互式 Qoder 多渠道浮窗仿真演示 */
+    .demo-stage {
+      background: var(--q-bg-elevated);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    .demo-caption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--q-text-tertiary);
+      margin-bottom: 12px;
+    }
+    .pick-card {
+      background: var(--q-content);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 14px;
+      box-shadow: var(--q-shadow-float);
+      overflow: hidden;
+    }
+    .pick-hd {
+      height: 42px;
+      padding: 0 14px;
+      background: var(--q-bg-elevated);
+      border-bottom: 1px solid var(--q-border-tertiary);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--q-text-secondary);
+    }
+    .wave-bars {
+      display: inline-flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 18px;
+    }
+    .wave-bars i {
+      display: block;
+      width: 2.5px;
+      border-radius: 2px;
+      background: var(--q-primary);
+      animation: qWave 1.1s ease-in-out infinite;
+    }
+    .wave-bars i:nth-child(2) { animation-delay: 0.12s; }
+    .wave-bars i:nth-child(3) { animation-delay: 0.24s; }
+    .wave-bars i:nth-child(4) { animation-delay: 0.36s; }
+    .wave-bars i:nth-child(5) { animation-delay: 0.48s; }
+    @keyframes qWave {
+      0%, 100% { height: 5px; opacity: 0.55; }
+      50% { height: 16px; opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .wave-bars i { animation: none; height: 10px; }
+    }
+
+    .pick-body {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .pick-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .pick-row:hover, .pick-row.active {
+      background: var(--q-primary-bg);
+      border-color: var(--q-primary-border);
+    }
+    .pick-num {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: var(--q-fill-tertiary);
+      color: var(--q-text-secondary);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .pick-row.active .pick-num {
+      background: var(--q-action-fill);
+      color: var(--q-action-text);
+    }
+    .pick-name {
+      width: 72px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--q-text-secondary);
+      flex-shrink: 0;
+    }
+    .pick-text {
+      flex: 1;
+      min-width: 0;
+      font-size: 13px;
+      color: var(--q-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pick-ms {
+      font-size: 11px;
+      color: var(--q-text-tertiary);
+      flex-shrink: 0;
+    }
+    .pick-pill {
+      display: none;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--q-action-fill);
+      color: var(--q-action-text);
+      font-size: 10.5px;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    .pick-row.active .pick-ms { display: none; }
+    .pick-row.active .pick-pill { display: inline-block; }
+
+    .pick-ft {
+      height: 36px;
+      padding: 0 12px;
+      border-top: 1px solid var(--q-border-tertiary);
+      background: var(--q-bg-elevated);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--q-text-tertiary);
+    }
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      background: var(--q-content);
+      border: 1px solid var(--q-border-secondary);
+      color: var(--q-text-secondary);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    /* Section Header */
+    .sec-head {
+      max-width: 640px;
+      margin-bottom: 32px;
+    }
+    .sec-head h2 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+    .sec-head p {
+      margin: 0;
+      color: var(--q-text-secondary);
+    }
+
+    /* Feature Grid */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--q-bg-elevated);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.22s ease;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: var(--q-primary-border);
+      box-shadow: var(--q-shadow-card);
+    }
+    .proto-card {
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease;
+    }
+    .proto-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--q-primary-border);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .card, .proto-card { transition: none; }
+      .card:hover, .proto-card:hover { transform: none; }
+    }
+    .card-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--q-primary-bg);
+      border: 1px solid var(--q-primary-border);
+      color: var(--q-primary-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .card h3 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--q-text-secondary);
+    }
+
+    /* Protocol Strip */
+    .proto-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .proto-card {
+      background: var(--q-content);
+      border: 1px solid var(--q-border-tertiary);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .proto-tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--q-primary-bg);
+      color: var(--q-primary-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .proto-card h4 { margin: 0 0 4px; font-size: 14px; }
+    .proto-card p { margin: 0; font-size: 12.5px; color: var(--q-text-secondary); }
+
+    /* Footer */
+    .q-footer {
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 16px 8px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--q-text-tertiary);
+    }
+    .q-footer a {
+      color: var(--q-text-secondary);
+      text-decoration: none;
+    }
+    .q-footer a:hover { color: var(--q-primary-text); }
+
+    /* Mobile Bottom Floating Capsule Dock (Qoder Adaptive Shell < 600px) */
+    .mobile-dock {
+      display: none;
+    }
+
+    @media (max-width: 939px) {
+      .hero { grid-template-columns: 1fr; padding: 40px 28px; }
+      .section { padding: 44px 28px; }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .proto-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 599px) {
+      .q-shell { padding: 0 0 84px; gap: 0; }
+      .q-panel { border-radius: 0; border-left: none; border-right: none; }
+      .top-nav { display: none; }
+      .hero { padding: 32px 20px; }
+      .hero h1 { font-size: 28px; }
+      .section { padding: 36px 20px; }
+      .grid-3, .proto-grid { grid-template-columns: 1fr; }
+      .mobile-dock {
+        display: flex;
+        position: fixed;
+        left: 50%;
+        bottom: 14px;
+        transform: translateX(-50%);
+        max-width: 420px;
+        width: calc(100% - 28px);
+        background: var(--q-bg-spotlight);
+        border: 1px solid var(--q-border-tertiary);
+        border-radius: 22px;
+        padding: 4px;
+        box-shadow: var(--q-shadow-float);
+        justify-content: space-around;
+        z-index: 50;
+      }
+      .mobile-dock a, .mobile-dock button {
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 12px;
+        border-radius: 18px;
+        border: none;
+        background: transparent;
+        color: var(--q-text-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+      }
+      .mobile-dock a.cta {
+        background: var(--q-action-fill);
+        color: var(--q-action-text);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="q-shell">
+    <header class="q-topbar">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark" aria-hidden="true">
+          <img src="./favicon.svg" alt="" width="28" height="28" />
+        </span>
+        <span>OddlyVoice</span>
+      </a>
+      <nav class="top-nav" aria-label="主导航">
+        <a class="nav-link active" href="#features">核心特性</a>
+        <a class="nav-link" href="#protocols">开放协议</a>
+        <a class="nav-link" href="#download">下载体验</a>
+        <a class="nav-link" href="./plugin-dev.html">插件开发指南</a>
+      </nav>
+      <div class="top-actions">
+        <button class="btn icon-btn" id="themeToggle" type="button" aria-label="切换亮暗主题" title="切换亮暗主题">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z"/></svg>
+        </button>
+        <a class="btn btn-primary" href="./plugin-dev.html">编写插件</a>
+      </div>
+    </header>
+
+    <main class="q-panel">
+      <!-- Hero -->
+      <section class="hero">
+        <div>
+          <div class="eyebrow">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 3l2.5 5.5l5.5 2.5l-5.5 2.5l-2.5 5.5l-2.5 -5.5l-5.5 -2.5l5.5 -2.5z"/></svg>
+            <span>v0.1.1 · Rust + GPUI 原生桌面听写工作台</span>
+          </div>
+          <h1>按下说话，悬停即选，<br />把声音自然落成文字。</h1>
+          <p class="lead">
+            OddlyVoice 是一款遵循 Qoder 静谧美学、完全中立开源的桌面语音输入工具。支持多渠道并行听写、鼠标旁悬停松手即选、LLM 融合定稿，以及基于开放行业标准的 OVPP v1 插件生态。
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" href="#download">下载 Windows 单文件版</a>
+            <a class="btn btn-lg" href="./plugin-dev.html">阅读插件开发文档</a>
+          </div>
+          <div class="hero-meta">
+            <span>MIT 开源协议</span>
+            <span>单文件绿色 .exe（~35 MB）</span>
+            <span>零厂商私钥 · 开放标准协议</span>
+          </div>
+        </div>
+
+        <!-- 交互式 Qoder 浮窗预览 -->
+        <div class="demo-stage" aria-label="多渠道候选浮窗交互预览">
+          <div class="demo-caption">
+            <span>交互预览 · 鼠标悬停切换候选</span>
+            <span class="kbd">长按 右 Alt</span>
+          </div>
+          <div class="pick-card">
+            <div class="pick-hd">
+              <span class="wave-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+              <span id="demoHint">移至目标项 · 松开 右 Alt 即上屏</span>
+            </div>
+            <div class="pick-body" id="demoList">
+              <div class="pick-row active" data-name="Whisper">
+                <span class="pick-num">1</span>
+                <span class="pick-name">Whisper</span>
+                <span class="pick-text">今天下午三点开会，记得带上最新版的 PPT。</span>
+                <span class="pick-ms">0.32s</span>
+                <span class="pick-pill">松手上屏</span>
+              </div>
+              <div class="pick-row" data-name="Deepgram">
+                <span class="pick-num">2</span>
+                <span class="pick-name">Deepgram</span>
+                <span class="pick-text">今天下午三点开会记得带上最新版的 PPT</span>
+                <span class="pick-ms">0.21s</span>
+                <span class="pick-pill">松手上屏</span>
+              </div>
+              <div class="pick-row" data-name="Wyoming">
+                <span class="pick-num">3</span>
+                <span class="pick-name">本地离线</span>
+                <span class="pick-text">今天下午三点开会，记得带上最新版 PPT。</span>
+                <span class="pick-ms">0.18s</span>
+                <span class="pick-pill">松手上屏</span>
+              </div>
+            </div>
+            <div class="pick-ft">
+              <span><span class="kbd">鼠标悬停</span> 瞄准候选</span>
+              <span><span class="kbd">松开 右 Alt</span> 立即上屏</span>
+              <span><span class="kbd">Esc</span> 取消</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section class="section" id="features">
+        <div class="sec-head">
+          <h2>为日常高频听写打磨的每一毫秒</h2>
+          <p>从底层 WASAPI 采集到 DirectComposition 透明浮窗，全链路围绕低延迟与零打扰设计。</p>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M12 12l3 2"/><path d="M12 7v5"/></svg>
+            </div>
+            <h3>按住悬停 · 松手即选</h3>
+            <p>长按录音键瞬间在鼠标旁定住展开多路候选，手腕轻划瞄准最优结果，松开按键即刻上屏，全程无需二次点击。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11"/></svg>
+            </div>
+            <h3>热键预热 & 连接池复用</h3>
+            <p>按下快捷键瞬间并行预热 HTTP/2 TLS、WebSocket 与 Wyoming 连接，音频采集与网络建连同时启动，压低首包延迟。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 3l2.5 5.5l5.5 2.5l-5.5 2.5l-2.5 5.5l-2.5 -5.5l-5.5 -2.5l5.5 -2.5z"/></svg>
+            </div>
+            <h3>LLM 融合定稿 & 智能优选</h3>
+            <p>多渠道并行转写后，可由兼容 OpenAI 的大模型交叉纠错融合定稿（高相似度自动跳过省 Token），或由 Jev 择优上屏。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/><path d="M9 12l2 2l4 -4"/></svg>
+            </div>
+            <h3>严格域名白名单沙箱</h3>
+            <p>安装插件前强展示允许访问的域名列表与 SHA-256 指纹，Rust 宿主层强制拦截未授权外网请求与重定向绕过。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 21a9 9 0 0 1 0 -18c4.97 0 9 3.582 9 8c0 1.06 -.474 2.078 -1.318 2.828c-.844 .75 -1.989 1.172 -3.182 1.172h-2.5a2 2 0 0 0 -1 3.75a1.3 1.3 0 0 1 -1 2.25"/></svg>
+            </div>
+            <h3>Qoder 原生四套主题</h3>
+            <p>内置森林、薄荷、蜜色、羊皮纸 4 套主题家族 × 亮/暗双模式，1px 精细分隔线与高对比度控件，久看舒缓。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></svg>
+            </div>
+            <h3>单文件绿色版 & 自动更新</h3>
+            <p>静态链接零外部运行时依赖，拷贝即用；支持 GitHub Releases 与自定义 <code>latest.json</code> 一键静默下载并重启替换。</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Open Protocols -->
+      <section class="section" id="protocols">
+        <div class="sec-head">
+          <h2>开放标准优先（OVPP v1）</h2>
+          <p>不绑定任何封闭 SDK。一个 <code>.ovp.json</code> 清单即可接入云端官方 API 或本机离线推理模型。</p>
+        </div>
+        <div class="proto-grid">
+          <div class="proto-card">
+            <span class="proto-tag">openai-http</span>
+            <h4>OpenAI Audio API</h4>
+            <p>标准 <code>POST /v1/audio/transcriptions</code>，开箱兼容 OpenAI、Groq、硅基流动、Whisper.cpp 与 FunASR。</p>
+          </div>
+          <div class="proto-card">
+            <span class="proto-tag">ws-stream</span>
+            <h4>流式 WebSocket</h4>
+            <p>40ms 低延迟二进制 PCM / Base64 JSON 推流，支持自定义 JSONPath 与 <code>commitOnFinal</code> 多句定稿。</p>
+          </div>
+          <div class="proto-card">
+            <span class="proto-tag">wyoming-tcp</span>
+            <h4>Wyoming TCP</h4>
+            <p>原生兼容 Home Assistant / Rhasspy 开源语音标准，直连 <code>faster-whisper</code>、<code>sherpa-onnx</code> 等服务。</p>
+          </div>
+          <div class="proto-card">
+            <span class="proto-tag">wyoming-stdio</span>
+            <h4>Wyoming Stdio</h4>
+            <p>任意 Python / Go / Node / Rust 脚本 40 行即可封装本地模型，支持 <code>keepAlive</code> 常驻进程零冷启动。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Download CTA -->
+      <section class="section" id="download">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:20px;">
+          <div>
+            <h2 style="margin:0 0 6px;font-size:22px;">准备好开始了吗？</h2>
+            <p style="margin:0;color:var(--q-text-secondary);">下载 Windows x64 单文件绿色版，或按 OVPP v1 规范几分钟编写你的专属语音插件。</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;">
+            <a class="btn btn-primary btn-lg" href="https://github.com/OddlyLabs/OddlyVoice/releases/latest" target="_blank" rel="noopener">前往 Releases 下载</a>
+            <a class="btn btn-lg" href="./plugin-dev.html">打开插件开发说明 →</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="q-footer">
+      <span>OddlyVoice · MIT License · 中立开放标准语音听写工作台</span>
+      <div style="display:flex;gap:16px;">
+        <a href="./plugin-dev.html">插件开发指南</a>
+        <a href="https://github.com/OddlyLabs/OddlyVoice" target="_blank" rel="noopener">GitHub 仓库</a>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 移动端 Qoder 底部悬浮胶囊导航栏 -->
+  <nav class="mobile-dock" aria-label="移动端快捷导航">
+    <a href="#features">特性</a>
+    <a href="#protocols">协议</a>
+    <a href="./plugin-dev.html">插件文档</a>
+    <a class="cta" href="#download">下载</a>
+  </nav>
+
+  <script>
+    const root = document.documentElement;
+    const saved = localStorage.getItem('ov-theme');
+    if (saved === 'forest-dark' || saved === 'forest-light') {
+      root.setAttribute('data-theme', saved);
+    }
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'forest-dark' ? 'forest-light' : 'forest-dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('ov-theme', next);
+    });
+
+    const rows = document.querySelectorAll('#demoList .pick-row');
+    const hint = document.getElementById('demoHint');
+    rows.forEach((row) => {
+      row.addEventListener('mouseenter', () => {
+        rows.forEach((r) => r.classList.remove('active'));
+        row.classList.add('active');
+        hint.textContent = `已瞄准「${row.dataset.name}」· 松开 右 Alt 即上屏`;
+      });
+    });
+  </script>
+</body>
+</html>

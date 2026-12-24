@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/platform",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.6"
+edition = "2024"
+authors = ["OddlyVoice"]
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# 保留工作区的调试信息，减少 GPUI 等依赖在 Windows 下生成的符号体积。
+[profile.dev.package."*"]
+debug = false

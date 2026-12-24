@@ -1,0 +1,990 @@
+//! Run the real GPUI renderer in an isolated hidden window, without global input or capture.
+use crate::settings::{Settings, ThemeFamily};
+use crate::ui::{self, AppHub, hud, pick, settings::SettingsView};
+use crate::{assets, controller::UiEvent};
+use crate::{init, overlay, settings_options};
+use gpui_kit::{
+    AnyWindowHandle, App, AsyncApp, Entity, Window, point, prelude::*, px, size,
+    test::TestWindowExt,
+};
+use oddly_core::plugin::builtin_plugins;
+use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub fn run() {
+    let data_dir = std::env::current_dir()
+        .unwrap()
+        .join("target/ui-test-data")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            oddly_core::util::now_ms()
+        ));
+    oddly_core::util::set_data_dir(data_dir);
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime for screenshots");
+    let _guard = rt.enter();
+    gpui_kit::application()
+        .with_assets(assets::CombinedAssets)
+        .run(|cx| {
+            let initial = Settings {
+                theme: "light".into(),
+                theme_family: ThemeFamily::Forest,
+                ..Default::default()
+            };
+            let _ = init(&initial, cx);
+            cx.set_reduce_motion(true);
+            cx.spawn(async |cx| {
+                if let Err(err) = capture(cx).await {
+                    eprintln!("截图失败 {err:#}");
+                    std::process::exit(1);
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}
+
+async fn resize(
+    handle: AnyWindowHandle,
+    width: f32,
+    height: f32,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let target = size(px(width), px(height));
+    handle.update(cx, |_, w, _| w.resize(target))?;
+    for _ in 0..100 {
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+        let actual = handle.update(cx, |_, w, _| w.viewport_size())?;
+        if (actual.width - target.width).abs() <= px(1.)
+            && (actual.height - target.height).abs() <= px(1.)
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("窗口未能调整至 {width} × {height}")
+}
+
+async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
+    std::fs::create_dir_all("target/screenshots")?;
+    let (ui_tx, mut ui_events) = mpsc::unbounded_channel();
+    let (handle, hub) = cx.update(|cx| {
+        let plugins = builtin_plugins();
+        let settings = Settings {
+            theme: "light".into(),
+            theme_family: ThemeFamily::Forest,
+            ..Default::default()
+        };
+        let state = cx.new(|_| {
+            AppHub::new(
+                Arc::new(RwLock::new(settings)),
+                Arc::new(AtomicU64::new(0)),
+                plugins,
+                Arc::default(),
+                mpsc::unbounded_channel().0,
+                ui_tx,
+                None,
+                Arc::default(),
+                HashSet::new(),
+            )
+        });
+        let hub = state.clone();
+        let window = gpui_kit::open_window(settings_options(false, cx), cx, move |w, cx| {
+            cx.new(|cx| SettingsView::new(state, w, cx))
+        });
+        (window, hub)
+    });
+    let handle = handle.await?.0;
+    resize(handle, 1240., 780., cx).await?;
+    let window = PreviewWindow(handle);
+    window.save("home", cx)?;
+    let record = window.check(cx, |w| Ok(w.find("record").bounds()))?;
+    window.click("pause", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            (record.origin.y - w.find("record").bounds().origin.y).abs() < px(0.5),
+            "切换快捷键暂停状态时输入框位置变化"
+        );
+        Ok(())
+    })?;
+    window.click("pause", cx)?;
+    let dock = window.check(cx, |w| {
+        let dock = w.find("dock-workbench").bounds();
+        anyhow::ensure!(w.find("wb-draft").selected() == Some(true));
+        anyhow::ensure!(w.find("open-settings").bounds().origin.y - dock.origin.y > px(400.));
+        Ok(dock)
+    })?;
+    window.click("dock-split-toggle", cx)?;
+    window.save("dock-joined", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("open-settings").bounds().origin.y - dock.origin.y < px(220.),
+            "合并后悬浮栏未合拢"
+        );
+        Ok(())
+    })?;
+    window.click("dock-split-toggle", cx)?;
+    window.click("toggle-sidebar", cx)?;
+    window.save("collapsed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("wb-draft").is_none());
+        anyhow::ensure!(dock == w.find("dock-workbench").bounds());
+        Ok(())
+    })?;
+    window.click("dock-engines", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("engines-nav-links").is_none());
+        Ok(())
+    })?;
+    window.click("back", cx)?;
+    window.expect_selected("dock-workbench", cx)?;
+    window.click("forward", cx)?;
+    window.expect_selected("dock-engines", cx)?;
+    window.click("toggle-sidebar", cx)?;
+    window.save("plugins", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.click("installed-add", cx)?;
+    window.save("add-plugins", cx)?;
+    window.expect_selected("eng-add", cx)?;
+    window.click("dock-history", cx)?;
+    window.save("history", cx)?;
+    window.expect_selected("hist-all", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("eng-add").is_none());
+        Ok(())
+    })?;
+    window.click("dock-engines", cx)?;
+    window.expect_selected("eng-add", cx)?;
+    window.click("eng-compare", cx)?;
+    window.save("compare", cx)?;
+    window.expect_selected("dock-engines", cx)?;
+    window.expect_selected("eng-compare", cx)?;
+
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.apply_ui_event(
+                UiEvent::Compare(crate::controller::CompareModel {
+                    active: true,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        })
+    });
+    window.click("dock-history", cx)?;
+    window.expect_selected("eng-compare", cx)?;
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.apply_ui_event(UiEvent::Compare(Default::default()), cx)
+        })
+    });
+
+    window.click("open-settings", cx)?;
+    window.save("general", cx)?;
+    window.expect_selected("settings-general", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("dock-workbench").is_none());
+        anyhow::ensure!(
+            w.try_find("eng-installed").is_none()
+                && w.try_find("plugin-cfg-system-speech").is_none()
+        );
+        anyhow::ensure!(w.try_find("按选用次数排序").is_none());
+        Ok(())
+    })?;
+    window.click("settings-intelligence", cx)?;
+    window.save("intelligence", cx)?;
+    window.click("settings-about", cx)?;
+    window.save("about", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.try_find("about-open-repo").is_some() && w.try_find("check-update").is_some()
+        );
+        Ok(())
+    })?;
+    window.click("settings-appearance", cx)?;
+    window.save("appearance", cx)?;
+    window.expect_selected("theme-forest", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("dock-opacity").is_some());
+        Ok(())
+    })?;
+    for id in ["theme-mint", "theme-bee", "theme-parchment"] {
+        window.click(id, cx)?;
+        window.save(id, cx)?;
+        window.expect_selected(id, cx)?;
+    }
+    window.click("theme-forest", cx)?;
+    for (id, name) in [("settings-audio", "audio"), ("settings-keys", "shortcuts")] {
+        window.click(id, cx)?;
+        window.save(name, cx)?;
+        window.expect_selected(id, cx)?;
+    }
+    window.click("back-to-app", cx)?;
+    window.expect_selected("eng-compare", cx)?;
+    window.click("dock-workbench", cx)?;
+    window.save("editor", cx)?;
+    cx.update(|cx| hub.update(cx, |h, cx| h.apply_ui_event(UiEvent::DraftActive(true), cx)));
+    window.click("dock-engines", cx)?;
+    window.expect_selected("dock-workbench", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("draft-channel").disabled() == Some(true));
+        Ok(())
+    })?;
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.apply_ui_event(UiEvent::DraftActive(false), cx)
+        })
+    });
+    window.click("draft-channel", cx)?;
+    window.choose_menu_item("本地 Whisper / SenseVoice HTTP", cx)?;
+    window.expect_selected("dock-workbench", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.channel == "local-whisper"));
+    window.click("draft-channel", cx)?;
+    window.choose_menu_item("OpenAI Whisper（官方兼容） · 未配置「API Key」", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find(("plugin-field", 0usize)).visible());
+        Ok(())
+    })?;
+    window.click("dock-workbench", cx)?;
+    window.click("draft-channel", cx)?;
+    window.save("draft-channel-picker", cx)?;
+    window.choose_menu_item("管理语音插件…", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.click("plugin-cfg-system-speech", cx)?;
+    window.save("system-speech-config", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("cfg-save").disabled() == Some(true));
+        Ok(())
+    })?;
+    window.click(("plugin-field", 0usize), cx)?;
+    window.update(cx, |w, cx| {
+        w.input("en-US", cx);
+        Ok(())
+    })?;
+    window.click("cfg-save", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| {
+        h.snapshot_settings
+            .provider_config("system-speech")
+            .get("language")
+            .is_some_and(|v| v == "en-US")
+    }));
+    window.click("cfg-close", cx)?;
+    window.click("theme", cx)?;
+    window.save("plugins-dark", cx)?;
+    window.click("theme", cx)?;
+    resize(handle, 720., 540., cx).await?;
+    window.save("plugins-compact", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.try_find("engines-nav-links").is_none(),
+            "窄窗口默认收起侧栏"
+        );
+        Ok(())
+    })?;
+    window.click("eng-compare", cx)?;
+    window.save("compare-compact", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("compare-start").visible());
+        Ok(())
+    })?;
+    window.click("toggle-sidebar", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.try_find("engines-nav-links").is_some(),
+            "窄窗口可以手动展开侧栏"
+        );
+        Ok(())
+    })?;
+    window.click("toggle-sidebar", cx)?;
+    window.click("open-settings", cx)?;
+    window.click("settings-section", cx)?;
+    window.choose_menu_item("通用设置", cx)?;
+    window.click("back-to-app", cx)?;
+    window.expect_selected("eng-compare", cx)?;
+    window.click("dock-history", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("history-query").visible() && w.find("history-filter").visible());
+        Ok(())
+    })?;
+    window.click("dock-engines", cx)?;
+    window.click("eng-overlay", cx)?;
+    window.expect_selected("eng-overlay", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("pick-mode").visible(),
+            "候选浮窗选项应在插件管理内可用"
+        );
+        Ok(())
+    })?;
+    window.save("channel-preferences-compact", cx)?;
+    window.click("eng-add", cx)?;
+    capture_plugin_import(&window, &hub, &mut ui_events, cx).await?;
+    resize(handle, 1240., 780., cx).await?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("engines-nav-links").is_some());
+        Ok(())
+    })?;
+    window.expect_selected("eng-installed", cx)?;
+    capture_overlays(cx).await
+}
+
+struct PreviewWindow(AnyWindowHandle);
+
+impl PreviewWindow {
+    fn update<T>(
+        &self,
+        cx: &mut AsyncApp,
+        f: impl FnOnce(&mut Window, &mut App) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.0.update(cx, |_, w, cx| f(w, cx))?
+    }
+
+    fn check<T>(
+        &self,
+        cx: &mut AsyncApp,
+        f: impl FnOnce(&mut Window) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.update(cx, |w, cx| {
+            settle(w, cx);
+            f(w)
+        })
+    }
+
+    fn click(&self, id: impl Into<gpui_kit::ElementId>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.update(cx, |w, cx| {
+            settle(w, cx);
+            w.click(id, cx);
+            Ok(())
+        })
+    }
+
+    fn save(&self, name: &str, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.update(cx, |w, cx| save(name, w, cx))
+    }
+
+    fn expect_selected(&self, id: &'static str, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.check(cx, |w| {
+            anyhow::ensure!(w.find(id).selected() == Some(true), "{id} 未选中");
+            Ok(())
+        })
+    }
+
+    fn choose_menu_item(&self, label: &str, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.update(cx, |w, cx| {
+            settle(w, cx);
+            let mut menu = w.within("popup-menu");
+            let item = menu.find_by_label(label);
+            anyhow::ensure!(item.visible(), "菜单选项 {label} 不可见");
+            menu.click(item.path().last().unwrap().clone(), cx);
+            Ok(())
+        })
+    }
+}
+
+fn settle(w: &mut Window, cx: &mut App) {
+    w.render_frame(cx);
+    for _ in 0..2 {
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+    }
+}
+
+async fn apply_next_plugin_event(
+    hub: &Entity<AppHub>,
+    events: &mut mpsc::UnboundedReceiver<UiEvent>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let event = tokio::time::timeout(Duration::from_secs(8), events.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("插件操作未返回结果"))?;
+    cx.update(|cx| hub.update(cx, |h, cx| h.apply_ui_event(event, cx)));
+    Ok(())
+}
+
+async fn capture_plugin_import(
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    events: &mut mpsc::UnboundedReceiver<UiEvent>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let data_dir = oddly_core::util::data_dir();
+    let source_path = data_dir.join("index.json");
+    std::fs::write(
+        data_dir.join("test.ovp.json"),
+        r#"{
+        "ovpp": 1,
+        "id": "demo-http-asr",
+        "name": "Demo HTTP ASR",
+        "shortName": "Demo",
+        "version": "1.0.0",
+        "description": "用于界面回归测试的第三方 HTTP 转写插件夹具。",
+        "icon": "cloud",
+        "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M7 18a4.6 4.4 0 0 1 0 -9a5 4.5 0 0 1 11 2h1a3.5 3.5 0 0 1 0 7h-12\" /></svg>",
+        "permissions": {
+            "domains": ["asr.example.com"],
+            "localExec": false
+        },
+        "config": [
+            { "key": "apiKey", "label": "API Key", "type": "secret", "default": "", "placeholder": "sk-...", "required": true },
+            { "key": "model", "label": "模型", "type": "string", "default": "whisper-1", "required": false }
+        ],
+        "transport": {
+            "protocol": "openai-http",
+            "url": "https://asr.example.com/v1/audio/transcriptions",
+            "headers": {
+                "Authorization": "Bearer {{config.apiKey}}"
+            },
+            "formFields": {
+                "model": "{{config.model}}"
+            },
+            "responsePath": "text"
+        }
+    }"#,
+    )?;
+    std::fs::write(
+        &source_path,
+        r#"{
+        "ovppIndex": 1, "name": "测试插件源", "plugins": [
+            { "id": "demo-http-asr", "name": "Demo HTTP ASR", "url": "test.ovp.json" }
+        ]
+    }"#,
+    )?;
+    window.click("plugin-url-input", cx)?;
+    window.update(cx, |w, cx| {
+        w.input(&source_path.to_string_lossy(), cx);
+        w.press("enter", cx);
+        Ok(())
+    })?;
+    apply_next_plugin_event(hub, events, cx).await?;
+    window.save("source-added", cx)?;
+    window.click("import-follow-up", cx)?;
+    window.click("src-install-0-0", cx)?;
+    apply_next_plugin_event(hub, events, cx).await?;
+    window.save("import-review-compact", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("confirm-import").visible(),
+            "订阅列表中的安装确认应滚动到视野内"
+        );
+        Ok(())
+    })?;
+    window.click("confirm-import", cx)?;
+    window.save("plugin-installed-compact", cx)?;
+    window.click("import-follow-up", cx)?;
+    window.expect_selected("eng-installed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find(("plugin-field", 0usize)).visible(),
+            "安装结果应直达新插件的配置"
+        );
+        Ok(())
+    })?;
+    window.click(("plugin-field", 0usize), cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find(("plugin-field", 0usize)).focused() == Some(true),
+            "插件 API Key 输入框应获得焦点",
+        );
+        Ok(())
+    })?;
+    window.update(cx, |w, cx| {
+        w.input("fixture-key", cx);
+        Ok(())
+    })?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("cfg-save").disabled() != Some(true),
+            "输入 API Key 后应可保存"
+        );
+        Ok(())
+    })?;
+    window.click("eng-add", cx)?;
+    window.click("eng-installed", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("cfg-save").disabled() != Some(true),
+            "切页后应保留尚未保存的输入"
+        );
+        Ok(())
+    })?;
+    window.click("cfg-save", cx)?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| {
+        h.snapshot_settings
+            .provider_config("demo-http-asr")
+            .get("apiKey")
+            .is_some_and(|v| v == "fixture-key")
+    }));
+    window.click("cfg-close", cx)?;
+    window.click("use-plugin-demo-http-asr", cx)?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| h.snapshot_settings.channel == "demo-http-asr"));
+    window.click("plugin-del-demo-http-asr", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("uninstall-confirm").visible(),
+            "卸载确认应滚动到视野内"
+        );
+        Ok(())
+    })?;
+    window.save("uninstall-review-compact", cx)?;
+    window.click("uninstall-cancel", cx)?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| {
+        h.plugins.iter().any(|p| p.manifest.id == "demo-http-asr")
+    }));
+    window.click("plugin-del-demo-http-asr", cx)?;
+    window.click("uninstall-confirm", cx)?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| {
+        !h.plugins.iter().any(|p| p.manifest.id == "demo-http-asr")
+            && h.snapshot_settings.channel == "system-speech"
+    }));
+    Ok(())
+}
+
+async fn capture_overlays(cx: &mut AsyncApp) -> anyhow::Result<()> {
+    use crate::controller::{
+        FinalizedRow, FinalizedState, HoverTarget, HudKind, HudModel, PickModel, Row, RowState,
+    };
+
+    let sample_wave = [
+        0.04, 0.06, 0.14, 0.28, 0.52, 0.78, 0.44, 0.19, 0.08, 0.24, 0.62, 0.88, 0.71, 0.35, 0.16,
+        0.05, 0.18, 0.49, 0.82, 0.64, 0.31, 0.15, 0.42, 0.76, 0.58, 0.29, 0.11, 0.38, 0.67, 0.51,
+        0.22, 0.09,
+    ];
+
+    let mk = |id: &str,
+              short: &str,
+              icon: &str,
+              state: RowState,
+              draft: &str,
+              text: &str,
+              ms: Option<u64>| Row {
+        provider_id: id.into(),
+        provider_name: short.into(),
+        provider_short: short.into(),
+        provider_icon: icon.into(),
+        requires_login: false,
+        diff_segs: if state == RowState::Final && !draft.is_empty() && draft != text {
+            oddly_core::util::diff_segments(draft, text)
+        } else {
+            Vec::new()
+        },
+        text: text.into(),
+        state,
+        ms,
+    };
+
+    let sample_rows = || {
+        vec![
+            mk(
+                "openai-whisper",
+                "Whisper",
+                "cloud",
+                RowState::Final,
+                "你好呀看看效果如何",
+                "你好呀，看看效果如何。",
+                Some(370),
+            ),
+            mk(
+                "groq-whisper",
+                "Groq",
+                "bolt",
+                RowState::Final,
+                "",
+                "你好呀，看看效果如何。",
+                Some(290),
+            ),
+            mk(
+                "siliconflow",
+                "硅基流动",
+                "sparkles",
+                RowState::Final,
+                "",
+                "你好呀，看看效果如何",
+                Some(230),
+            ),
+            mk(
+                "local-whisper",
+                "本地 HTTP",
+                "cpu",
+                RowState::Final,
+                "",
+                "你好呀看看效果如何",
+                Some(210),
+            ),
+            mk(
+                "wyoming-local",
+                "Wyoming",
+                "world",
+                RowState::Final,
+                "",
+                "你好呀，看看效果如何？",
+                Some(180),
+            ),
+            mk(
+                "custom-ws",
+                "自定义 WS",
+                "puzzle",
+                RowState::Error,
+                "",
+                "未配置「API Key」",
+                None,
+            ),
+        ]
+    };
+
+    let hub = cx.update(|cx| {
+        ui::apply_theme("light", ThemeFamily::Forest, 100, 13, "misans", cx);
+        let plugins = builtin_plugins();
+        let settings = Settings {
+            theme: "light".into(),
+            theme_family: ThemeFamily::Forest,
+            ..Default::default()
+        };
+        cx.new(|_| {
+            let mut h = AppHub::new(
+                Arc::new(RwLock::new(settings)),
+                Arc::new(AtomicU64::new(0)),
+                plugins,
+                Arc::default(),
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                None,
+                Arc::default(),
+                HashSet::new(),
+            );
+            h.level = 0.62;
+            h.level_history.seed(&sample_wave);
+            h.pick = PickModel {
+                visible: true,
+                expanded: true,
+                recording: false,
+                sel: 4,
+                rows: sample_rows(),
+                finalized: Some(FinalizedRow {
+                    state: FinalizedState::Ready,
+                    text: "你好呀，看看效果如何？".into(),
+                    note: "综合 5 路插件候选语义与标点，已优选最自然表达".into(),
+                    ms: Some(310),
+                    source_provider: None,
+                }),
+                sel_final: true,
+                ..Default::default()
+            };
+            h
+        })
+    });
+
+    let (lw, lh) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    let pick_win: AnyWindowHandle = cx
+        .update(|cx| {
+            let state = hub.clone();
+            cx.open_window(overlay(lw, lh, cx), move |w, cx| {
+                cx.new(|cx| pick::PickView::new_preview(state, w, cx))
+            })
+        })
+        .await?
+        .into();
+    resize(pick_win, lw, lh, cx).await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(450))
+        .await;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-light", w, cx))??;
+
+    // 录音态候选浮窗
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.pick.recording = true;
+            h.pick.hover_release = false;
+            h.pick.hovered = None;
+            h.pick.finalized = None;
+            h.pick.sel_final = false;
+            h.pick.sel = 0;
+            h.pick.rows = vec![
+                mk(
+                    "openai-whisper",
+                    "Whisper",
+                    "cloud",
+                    RowState::Listen,
+                    "",
+                    "你好呀，正在测试全新的 Qoder 声纹",
+                    None,
+                ),
+                mk(
+                    "wyoming-local",
+                    "Wyoming",
+                    "world",
+                    RowState::Listen,
+                    "",
+                    "你好呀，正在测试全新 Qoder",
+                    None,
+                ),
+                mk(
+                    "local-whisper",
+                    "本地 HTTP",
+                    "cpu",
+                    RowState::Wait,
+                    "",
+                    "",
+                    None,
+                ),
+            ];
+            cx.notify();
+        });
+    });
+    let (rw, rh) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, rw, rh, cx).await?;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-recording", w, cx))??;
+
+    // 按住悬停 · 松手即选模式
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.pick.recording = true;
+            h.pick.hover_release = true;
+            h.pick.hovered = Some(HoverTarget::Row(1));
+            h.pick.hold_key_name = "右 Alt".into();
+            h.pick.sel = 1;
+            h.pick.rows = vec![
+                mk(
+                    "openai-whisper",
+                    "Whisper",
+                    "cloud",
+                    RowState::Listen,
+                    "",
+                    "你好呀，拖动鼠标到最优候选",
+                    None,
+                ),
+                mk(
+                    "wyoming-local",
+                    "Wyoming",
+                    "world",
+                    RowState::Listen,
+                    "",
+                    "你好呀，拖动鼠标到最优候选，松手即上屏。",
+                    None,
+                ),
+                mk(
+                    "local-whisper",
+                    "本地 HTTP",
+                    "cpu",
+                    RowState::Listen,
+                    "",
+                    "你好呀拖动鼠标到最优候选松手上屏",
+                    None,
+                ),
+            ];
+            cx.notify();
+        });
+    });
+    let (hw, hh) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, hw, hh, cx).await?;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-hover", w, cx))??;
+    cx.update(|cx| {
+        hub.update(cx, |h, _| {
+            h.pick.hover_release = false;
+            h.pick.hovered = None;
+        });
+    });
+
+    // 深色完成态候选浮窗
+    cx.update(|cx| {
+        ui::apply_theme("dark", ThemeFamily::Forest, 100, 13, "misans", cx);
+        hub.update(cx, |h, cx| {
+            h.pick.recording = false;
+            h.pick.rows = sample_rows();
+            h.pick.sel = 4;
+            cx.notify();
+        });
+    });
+    let (dw, dh) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, dw, dh, cx).await?;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-dark", w, cx))??;
+
+    // 长多行候选回归场景
+    cx.update(|cx| {
+        ui::apply_theme("light", ThemeFamily::Forest, 100, 13, "misans", cx);
+        hub.update(cx, |h, cx| {
+            h.pick.recording = false;
+            h.pick.expanded = true;
+            h.pick.finalized = None;
+            h.pick.sel_final = false;
+            h.pick.sel = 1;
+            h.pick.rows = vec![
+                mk(
+                    "openai-whisper",
+                    "Whisper",
+                    "cloud",
+                    RowState::Final,
+                    "",
+                    "你好你好你好你好。你好你好，看看效果。",
+                    Some(450),
+                ),
+                mk(
+                    "wyoming-local",
+                    "Wyoming",
+                    "world",
+                    RowState::Final,
+                    "",
+                    "你好。你好。你好，你好，你好。你好，你好，你好，看看效果。",
+                    Some(920),
+                ),
+                mk(
+                    "groq-whisper",
+                    "Groq",
+                    "bolt",
+                    RowState::Final,
+                    "",
+                    "你好你好呀你好，你好，你好你好你好你好，看看效果",
+                    Some(240),
+                ),
+                mk(
+                    "siliconflow",
+                    "硅基流动",
+                    "sparkles",
+                    RowState::Final,
+                    "",
+                    "你好明天晚上你好你好你你好你好你好看看效果",
+                    Some(220),
+                ),
+                mk(
+                    "local-whisper",
+                    "本地 HTTP",
+                    "cpu",
+                    RowState::Final,
+                    "",
+                    "你好你好你好你这个",
+                    Some(50),
+                ),
+                mk(
+                    "deepgram",
+                    "Deepgram",
+                    "puzzle",
+                    RowState::Final,
+                    "",
+                    "你好。明天晚上你好，你好，你好。你好，你好，你好，看看效果。",
+                    Some(230),
+                ),
+                mk(
+                    "custom-ws",
+                    "自定义 WS",
+                    "terminal",
+                    RowState::Error,
+                    "",
+                    "未授权域名访问",
+                    None,
+                ),
+            ];
+            cx.notify();
+        });
+    });
+    let (long_w, long_h) =
+        cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, long_w, long_h, cx).await?;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-long", w, cx))??;
+
+    // 收起态实时声纹胶囊
+    cx.update(|cx| {
+        ui::apply_theme("light", ThemeFamily::Forest, 100, 13, "misans", cx);
+        hub.update(cx, |h, cx| {
+            h.pick.expanded = false;
+            h.pick.recording = true;
+            h.pick.rows = vec![
+                mk(
+                    "openai-whisper",
+                    "Whisper",
+                    "cloud",
+                    RowState::Listen,
+                    "",
+                    "你好呀，录音时不会挡住输入框",
+                    None,
+                ),
+                mk(
+                    "wyoming-local",
+                    "Wyoming",
+                    "world",
+                    RowState::Listen,
+                    "",
+                    "",
+                    None,
+                ),
+            ];
+            h.pick.sel = 0;
+            cx.notify();
+        });
+    });
+    let (cw, ch) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, cw, ch, cx).await?;
+    pick_win.update(cx, |_, w, cx| save_transparent("pick-chip", w, cx))??;
+
+    // 底部悬浮录音 HUD（浅色 & 深色）
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.hud = HudModel {
+                kind: HudKind::Listen,
+                provider_id: "openai-whisper".into(),
+                provider_name: "Whisper".into(),
+                provider_icon: "cloud".into(),
+                text: "你好呀，看看全新的 Qoder 声纹效果。".into(),
+            };
+            cx.notify();
+        });
+    });
+    let hud_win: AnyWindowHandle = cx
+        .update(|cx| {
+            let state = hub.clone();
+            cx.open_window(overlay(hud::HUD_W, hud::HUD_H, cx), move |w, cx| {
+                cx.new(|cx| hud::HudView::new_preview(state, w, cx))
+            })
+        })
+        .await?
+        .into();
+    resize(hud_win, hud::HUD_W, hud::HUD_H, cx).await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    hud_win.update(cx, |_, w, cx| save_transparent("hud-listen", w, cx))??;
+
+    cx.update(|cx| ui::apply_theme("dark", ThemeFamily::Forest, 100, 13, "misans", cx));
+    hud_win.update(cx, |_, w, cx| save_transparent("hud-dark", w, cx))??;
+
+    Ok(())
+}
+
+fn save_transparent(name: &str, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    w.simulate_mouse_move(point(px(-1.), px(-1.)), cx);
+    w.render_frame(cx);
+    w.simulate_next_frame(cx);
+    w.render_frame(cx);
+    let image = w.render_to_image()?;
+    anyhow::ensure!(
+        image.width() > 0 && image.height() > 0,
+        "浮窗 {name} 渲染出空尺寸图像"
+    );
+    let tl = image.get_pixel(0, 0).0;
+    let br = image.get_pixel(image.width() - 1, image.height() - 1).0;
+    anyhow::ensure!(
+        tl[3] == 0 && br[3] <= 2,
+        "浮窗 {name} 存在不透明底色（疑似白底回归）：top_left={tl:?}, bottom_right={br:?}"
+    );
+    let path = format!("target/screenshots/{name}.png");
+    image.save(&path)?;
+    println!("{path}");
+    Ok(())
+}
+
+fn save(name: &str, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    w.simulate_mouse_move(point(px(-1.), px(-1.)), cx);
+    w.render_frame(cx);
+    w.simulate_next_frame(cx);
+    w.render_frame(cx);
+    let image = w.render_to_image()?;
+    let path = format!("target/screenshots/{name}.png");
+    image.save(&path)?;
+    println!("{path}");
+    Ok(())
+}
