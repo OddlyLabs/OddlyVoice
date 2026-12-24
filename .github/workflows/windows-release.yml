@@ -2,19 +2,108 @@ name: Windows release
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: '发布为预发行版 (Pre-release)'
+        type: boolean
+        default: false
+      force_republish:
+        description: '即使当前版本标签已存在也重新构建并覆盖 Release 资产'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: windows-release
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve version and release gate
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(awk '
+            /^\[workspace\.package\]/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^version[[:space:]]*=[[:space:]]*"/, "")
+              gsub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$VERSION" ]; then
+            echo "::error::无法从 Cargo.toml 的 [workspace.package] 解析 version"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          EVENT="${{ github.event_name }}"
+          REF="${{ github.ref }}"
+          REF_NAME="${{ github.ref_name }}"
+          FORCE="${{ inputs.force_republish || false }}"
+          INPUT_PRE="${{ inputs.prerelease || false }}"
+
+          IS_PRE="false"
+          if [ "$INPUT_PRE" = "true" ] || [[ "$VERSION" == *-* ]]; then
+            IS_PRE="true"
+          fi
+
+          SHOULD_RELEASE="false"
+          if [ "$EVENT" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            if [ "$REF_NAME" != "$TAG" ]; then
+              echo "::error::推送标签 ${REF_NAME} 与 Cargo.toml 版本 ${TAG} 不一致"
+              exit 1
+            fi
+            SHOULD_RELEASE="true"
+          elif [ "$EVENT" = "push" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "标签 ${TAG} 已存在，跳过自动发布。"
+              SHOULD_RELEASE="false"
+            else
+              echo "检测到新版本 ${TAG}，自动触发 Windows 发布流水线。"
+              SHOULD_RELEASE="true"
+            fi
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$FORCE" = "true" ]; then
+              SHOULD_RELEASE="true"
+            elif git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "标签 ${TAG} 已存在；如需覆盖资产请勾选 force_republish。"
+              SHOULD_RELEASE="false"
+            else
+              SHOULD_RELEASE="true"
+            fi
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
   build-windows:
-    name: Build Windows portable app
+    name: Build and publish Windows release
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
     env:
       ODDLYVOICE_UPDATE_PUBLIC_KEYS: ${{ vars.ODDLYVOICE_UPDATE_PUBLIC_KEYS }}
@@ -24,10 +113,26 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          cache: false
-      - name: Build portable executable and update manifest
+          cache: true
+          cache-on-failure: false
+          cache-key: windows-release
+      - name: Run workspace unit tests
+        run: cargo test --locked --workspace
+      - name: Ensure Inno Setup is available
         shell: pwsh
-        run: ./scripts/build-single-exe.ps1 -ExpectedTag $env:GITHUB_REF_NAME -DownloadBaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download"
+        run: |
+          $found = (Get-Command iscc -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build Windows portable app and setup installer
+        shell: pwsh
+        run: |
+          ./scripts/build-single-exe.ps1 `
+            -ExpectedTag "${{ needs.prepare.outputs.tag }}" `
+            -DownloadBaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download" `
+            -RepoSlug "$env:GITHUB_REPOSITORY" `
+            -BuildInstaller
       - name: Sign release manifest
         shell: pwsh
         env:
@@ -38,11 +143,19 @@ jobs:
           } else {
             node scripts/sign-update.mjs dist/latest.json
           }
-      - name: Publish release assets
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: OddlyVoice ${{ needs.prepare.outputs.tag }}
+          body_path: dist/release-notes.md
           generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           fail_on_unmatched_files: true
           files: |
-            dist/OddlyVoice-*-win-*.exe
+            dist/OddlyVoice-${{ needs.prepare.outputs.version }}-win-x64-setup.exe
+            dist/OddlyVoice-${{ needs.prepare.outputs.version }}-win-x64.exe
             dist/latest.json
+            dist/SHA256SUMS.txt

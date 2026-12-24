@@ -1,19 +1,36 @@
-# 构建与清理
+# 构建与发布
 
 ## 本地开发
 
-需要安装项目固定版本的 Rust 工具链。常规检查使用 `cargo check --locked --workspace --all-targets`。本机磁盘紧张时，可把检查和发布构建交给 GitHub Actions 的 Windows runner。
+需要安装项目固定版本的 Rust 工具链（见 `rust-toolchain.toml`）。常规检查使用 `cargo check --locked --workspace --all-targets`。本机磁盘紧张时，可把检查和发布构建交给 GitHub Actions 的 Windows runner。
 
-## GitHub Actions
-
-`Rust CI` 在相关源码、资源或构建配置变化时运行，也可在 Actions 页面手动启动。每次只运行一项 Windows 编译检查，同时覆盖截图功能的代码。仅修改文档时跳过检查，同一分支有新提交时取消旧检查。PR 可以复用缓存，新的缓存只在非 PR 检查成功后保存。
-
-推送 `v*` 标签会触发 `Windows release`。脚本在编译前检查标签是否与 `Cargo.toml` 的版本一致。Actions 使用锁定的依赖构建便携版 exe，生成 `latest.json`，并将两者上传到 GitHub Release。发布使用仓库的 `GITHUB_TOKEN`，不上传编译缓存。
+## 本地打包 Windows 产物
 
 ```powershell
-git tag v0.1.1
-git push origin v0.1.1
+# 仅构建单文件绿色便携版 + latest.json + SHA256SUMS.txt
+./scripts/build-single-exe.ps1
+
+# 同时构建 Windows 安装包（需本机安装 Inno Setup 6）
+./scripts/build-single-exe.ps1 -BuildInstaller
 ```
+
+产物输出在 `dist/` 目录：
+- `OddlyVoice-<version>-win-x64.exe`（绿色便携版）
+- `OddlyVoice-<version>-win-x64-setup.exe`（标准安装版，免管理员权限安装到 `%LOCALAPPDATA%\Programs\OddlyVoice`）
+- `latest.json`（应用内自动更新清单）
+- `SHA256SUMS.txt`（全量 SHA-256 校验文件）
+
+## GitHub Actions 自动检查与发版
+
+### `Rust CI`
+在源码、资源或构建配置变更时自动运行 Windows workspace 编译检查（含 `screenshots` 回归特性）、`clippy -D warnings` 与全量单元测试。
+
+### `Windows release`
+支持三种触发方式，统一执行全量单元测试、编译打包（便携版 + 安装版 + `latest.json` + `SHA256SUMS.txt`）并自动发布到 GitHub Releases：
+
+1. **改版本号推送即自动发版（推荐）**：修改根目录 `Cargo.toml` 的 `[workspace.package].version` 并推送到 `master`，流水线检测到对应 `v<version>` 标签尚未发布时，自动创建标签并发布 Release。
+2. **推送版本标签发版**：推送与 `Cargo.toml` 版本一致的 `v*` 标签（如 `git tag v0.1.7 && git push origin v0.1.7`）。
+3. **手动触发（`workflow_dispatch`）**：在 GitHub Actions 页面点击 **Run workflow**，支持选择预发行版或强制重发当前版本资产。
 
 ## 界面回归验证
 
@@ -25,7 +42,7 @@ cargo run --locked -p oddly-voice --features screenshots -j 2 -- --screenshots
 
 ## 清理本机构建缓存
 
-Cargo 缓存和界面回归产物默认位于根目录的 `target/`。在项目根目录运行 `cargo clean` 可清理该目录。若在里面临时存放了源码备份或想保留截图，请先移出。`dist/` 中的便携版和更新清单会保留。
+Cargo 缓存和界面回归产物默认位于根目录的 `target/`。在项目根目录运行 `cargo clean` 可清理该目录。`dist/` 中的便携版、安装包与更新清单会保留。
 
 ```powershell
 cargo clean

@@ -1,8 +1,11 @@
-﻿# 构建 Windows 单文件绿色版 .exe 并生成自更新清单 latest.json
+﻿# 构建 Windows 单文件便携版 .exe、可选标准安装包（Inno Setup）、自更新清单 latest.json、SHA256SUMS.txt 与发布说明
 param(
     [string]$DownloadBaseUrl = "https://github.com/OddlyLabs/OddlyVoice/releases/download",
+    [string]$RepoSlug = "OddlyLabs/OddlyVoice",
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$ExpectedTag,
+    [string]$Notes,
+    [switch]$BuildInstaller,
     [switch]$SkipCrtStatic
 )
 
@@ -10,6 +13,23 @@ $ErrorActionPreference = "Stop"
 $prevPath = $env:PATH
 $prevRustFlags = $env:RUSTFLAGS
 $root = Split-Path -Parent $PSScriptRoot
+
+function Resolve-IsccPath {
+    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    )) {
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    return $null
+}
 
 Push-Location $root
 try {
@@ -53,8 +73,9 @@ try {
         throw "未找到构建产物: $srcExe"
     }
 
-    $archTag = if ($Target -match 'aarch64') { "win-arm64" } else { "win-x64" }
-    $platformKey = if ($Target -match 'aarch64') { "windows-aarch64" } else { "windows-x86_64" }
+    $isArm64 = $Target -match 'aarch64'
+    $archTag = if ($isArm64) { "win-arm64" } else { "win-x64" }
+    $platformKey = if ($isArm64) { "windows-aarch64" } else { "windows-x86_64" }
     $assetName = "OddlyVoice-$version-$archTag.exe"
     $dstExe = Join-Path $dist $assetName
     Copy-Item -Force $srcExe $dstExe
@@ -62,10 +83,65 @@ try {
     $hash = (Get-FileHash -Algorithm SHA256 $dstExe).Hash.ToLowerInvariant()
     $size = (Get-Item $dstExe).Length
     $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $releaseNotes = if ([string]::IsNullOrWhiteSpace($Notes)) {
+        "OddlyVoice v$version Windows update"
+    } else {
+        $Notes
+    }
+
+    $checksumLines = [System.Collections.Generic.List[string]]::new()
+    $checksumLines.Add("$hash  $assetName")
+
+    $setupName = $null
+    $setupExe = $null
+    $setupHash = $null
+    $setupSize = $null
+    if ($BuildInstaller) {
+        $iscc = Resolve-IsccPath
+        if (-not $iscc) {
+            throw "未找到 Inno Setup 编译器 (ISCC.exe)，无法构建 Windows 安装包"
+        }
+        $issScript = Join-Path $PSScriptRoot "windows-installer.iss"
+        if (-not (Test-Path $issScript)) {
+            throw "未找到安装脚本: $issScript"
+        }
+        $iconPath = Join-Path $root "assets\icons\app.ico"
+        $setupBaseName = "OddlyVoice-$version-$archTag-setup"
+        $numericVersion = if ($version -match '^(\d+)\.(\d+)\.(\d+)') {
+            "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+        } else {
+            "0.0.0.0"
+        }
+        $innoArch = if ($isArm64) { "arm64" } else { "x64" }
+
+        Write-Host "==> 正在使用 Inno Setup 构建 Windows 安装包 ($setupBaseName.exe) ..."
+        & $iscc `
+            "/DAppVersion=$version" `
+            "/DAppNumericVersion=$numericVersion" `
+            "/DAppExePath=$dstExe" `
+            "/DAppIconPath=$iconPath" `
+            "/DOutputDir=$dist" `
+            "/DOutputBaseFilename=$setupBaseName" `
+            "/DArchAllowed=$innoArch" `
+            "/DArchInstall64=$innoArch" `
+            $issScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup 打包失败 (exit code $LASTEXITCODE)"
+        }
+
+        $setupName = "$setupBaseName.exe"
+        $setupExe = Join-Path $dist $setupName
+        if (-not (Test-Path $setupExe)) {
+            throw "未找到安装包产物: $setupExe"
+        }
+        $setupHash = (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant()
+        $setupSize = (Get-Item $setupExe).Length
+        $checksumLines.Add("$setupHash  $setupName")
+    }
 
     $manifest = [ordered]@{
         version = $version
-        notes = "OddlyVoice v$version Windows portable update"
+        notes = $releaseNotes
         pub_date = $pubDate
         platforms = [ordered]@{
             $platformKey = [ordered]@{
@@ -77,12 +153,49 @@ try {
     } | ConvertTo-Json -Depth 4
 
     $manifestPath = Join-Path $dist "latest.json"
-    [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($manifestPath, "$manifest`n", [System.Text.UTF8Encoding]::new($false))
+
+    $sumsPath = Join-Path $dist "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText($sumsPath, (($checksumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+    $portableMb = [math]::Round($size / 1MB, 2)
+    $releaseUrlBase = "$baseUrl/v$version"
+    $mdLines = [System.Collections.Generic.List[string]]::new()
+    $mdLines.Add("## Windows 下载选择（Windows 10 / 11 $archTag）")
+    $mdLines.Add("")
+    $mdLines.Add("| 版本类型 | 文件 | 大小 | 适用场景 |")
+    $mdLines.Add("| --- | --- | ---: | --- |")
+    if ($setupExe) {
+        $setupMb = [math]::Round($setupSize / 1MB, 2)
+        $mdLines.Add("| **标准安装版（推荐）** | [$setupName]($releaseUrlBase/$setupName) | $setupMb MB | 免管理员权限安装至当前用户目录，自动创建开始菜单快捷方式，可选桌面图标与静默开机自启，支持完整卸载与应用内自动更新 |")
+    }
+    $mdLines.Add("| **绿色便携版** | [$assetName]($releaseUrlBase/$assetName) | $portableMb MB | 单文件免安装，双击即可运行，支持应用内一键自动更新 |")
+    $mdLines.Add("")
+    $mdLines.Add("### 使用说明")
+    $mdLines.Add("- **应用内自动更新**：已安装版与便携版用户均可在「设置 → 关于」或托盘菜单中一键更新；开机自启默认隐藏主窗口并常驻系统托盘。")
+    $mdLines.Add("- **插件扩展**：本仓库不包含第三方插件，用户可通过「设置 → 语音引擎 / 插件」从第三方渠道导入 OVPP v1 插件；开发者可参考 [插件开发规范](https://github.com/$RepoSlug/blob/master/docs/PLUGIN_DEVELOPMENT.md)。")
+    $mdLines.Add("- **SmartScreen 提示**：开源版本暂未购买商业代码签名证书，首次运行如遇 Windows Defender 提示，请核对下方 SHA-256 后点击「更多信息 → 仍要运行」。")
+    $mdLines.Add("")
+    $mdLines.Add("### SHA-256 校验值")
+    $mdLines.Add('```text')
+    foreach ($line in $checksumLines) {
+        $mdLines.Add($line)
+    }
+    $mdLines.Add('```')
+
+    $notesPath = Join-Path $dist "release-notes.md"
+    [System.IO.File]::WriteAllText($notesPath, (($mdLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "==> 打包完成："
-    Write-Host "    单文件程序: $dstExe ($([math]::Round($size / 1MB, 2)) MB)"
-    Write-Host "    SHA-256  : $hash"
+    Write-Host "    便携版程序: $dstExe ($portableMb MB)"
+    Write-Host "    便携版 SHA: $hash"
+    if ($setupExe) {
+        Write-Host "    安装版程序: $setupExe ($([math]::Round($setupSize / 1MB, 2)) MB)"
+        Write-Host "    安装版 SHA: $setupHash"
+    }
     Write-Host "    更新清单  : $manifestPath"
+    Write-Host "    校验汇总  : $sumsPath"
+    Write-Host "    发布说明  : $notesPath"
 } finally {
     $env:PATH = $prevPath
     if ($null -eq $prevRustFlags) {
