@@ -1,0 +1,12 @@
+/target
+/dist
+/HANDOFF.md
+/voicekey-main/
+/external-plugins/
+/local-plugins/
+/OddlyVoice-Plugins/
+/*.ovp.json
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db

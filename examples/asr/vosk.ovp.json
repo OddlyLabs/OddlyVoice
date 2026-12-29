@@ -1,0 +1,22 @@
+{
+  "ovpp": 1,
+  "id": "vosk-sdk",
+  "name": "Vosk 离线识别",
+  "shortName": "Vosk",
+  "description": "选择已安装 vosk 的 Python 解释器、适配脚本和解压后的本地模型目录。",
+  "iconSvg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M4 10v4m4-9v14m4-17v20m4-17v14m4-9v4\"/></svg>",
+  "permissions": { "localExec": true },
+  "configSchema": [
+    {"key":"python","label":"Python 路径","required":true},
+    {"key":"script","label":"脚本路径","placeholder":"vosk_adapter.py 的绝对路径","required":true},
+    {"key":"model","label":"模型目录","required":true}
+  ],
+  "transport": {
+    "protocol":"wyoming-stdio",
+    "command":"{{config.python}}",
+    "args":["{{config.script}}","{{config.model}}"],
+    "name":"vosk",
+    "chunkMs":40,
+    "keepAlive":true
+  }
+}

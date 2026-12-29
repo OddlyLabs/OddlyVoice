@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OddlyVoice · 浏览器语音</title>
+<style>
+:root { color-scheme:light dark; font:15px/1.65 system-ui,sans-serif }
+body { margin:0; min-height:90vh; display:grid; place-items:center }
+main { width:min(85vw, 420px) }
+small,p { color:light-dark(#555d59,#bcc4bf) }
+h1 { font-size:22px; margin:.25em 0 }
+button { background:#436651; border:0; color:white; padding:8px 20px; border-radius:8px; font:inherit; cursor:pointer }
+button:disabled { opacity:.55; cursor:default }
+input { box-sizing:border-box; width:100%; margin-top:8px; padding:8px; font:inherit }
+</style>
+<main><small>OddlyVoice</small>
+<h1 id="state" role="status">连接浏览器语音</h1>
+<p>仅在选用此插件听写时，OddlyVoice 才会向本页发送录音。浏览器可能将音频交给在线语音服务处理。关闭标签页即可断开。</p>
+<button id="connect">同意并连接</button>
+<button id="install" hidden></button>
+<label id="transfer" hidden>复制此链接，在支持音轨输入的桌面浏览器中打开
+<input id="pair-link" type="text" readonly autocomplete="off" spellcheck="false"></label></main>
+<script>
+"use strict";
+const button = document.querySelector("#connect"), state = document.querySelector("#state");
+const token = location.hash.slice(1);
+history.replaceState(null, "", "/");
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const install = document.querySelector("#install");
+const ua = navigator.userAgent;
+// Some browsers silently ignore the audio-track argument, even when they expose Recognition.
+const supportsTrack = !/Android|Mobile/.test(ua) &&
+  (Number(ua.match(/Chrome\/(\d+)/)?.[1]) >= 135 || Number(ua.match(/Firefox\/(\d+)/)?.[1]) >= 160);
+let context, socket, current, packRequest;
+if (!token) {
+  state.textContent = "请从 OddlyVoice 重新发起连接";
+  button.disabled = true;
+} else if (!Recognition || !supportsTrack || !window.AudioContext) {
+  state.textContent = "此浏览器不支持音轨识别";
+  button.disabled = true;
+  button.hidden = true;
+  const link = document.querySelector("#pair-link");
+  link.value = location.origin + "/#" + token;
+  link.onfocus = () => link.select();
+  document.querySelector("#transfer").hidden = false;
+}
+function clear(abort) {
+  const s = current;
+  if (!s) return;
+  current = null;
+  clearTimeout(s.startTimer);
+  if (abort) { try { s.rec.abort(); } catch {} }
+  s.track.stop();
+  for (const node of s.nodes) node.stop();
+}
+function report(s, type, text) {
+  if (current !== s) return;
+  if (socket.readyState !== WebSocket.OPEN) { clear(true); return; }
+  socket.send(JSON.stringify({id:s.id,type,text}));
+  if (type !== "partial") {
+    state.textContent = type === "error" ? "识别失败 · " + text : "已连接，请保持本页开启";
+    clear(type === "error");
+  }
+}
+async function checkLocal({id,language}) {
+  packRequest = id;
+  install.hidden = true;
+  const opts = { langs: [language], processLocally: true };
+  let text;
+  try {
+    if (!("processLocally" in Recognition.prototype) || !Recognition.available) {
+      throw new Error("此浏览器不支持本机识别");
+    }
+    const status = await Recognition.available(opts);
+    if (packRequest !== id || socket.readyState !== WebSocket.OPEN) return;
+    if (status === "available") {
+      state.textContent = language + " 离线识别已就绪";
+      socket.send(JSON.stringify({id,type:"localReady"}));
+      return;
+    }
+    if (status === "downloadable" && Recognition.install) {
+      text = "请在配对页下载 " + language + " 离线包";
+      install.hidden = install.disabled = false;
+      install.textContent = "下载 " + language + " 离线包";
+      install.onclick = async () => {
+        install.disabled = true;
+        state.textContent = "正在下载 " + language + " 离线包…";
+        try {
+          const ok = await Recognition.install(opts);
+          if (packRequest !== id) return;
+          if (!ok) throw new Error();
+          install.hidden = true;
+          state.textContent = "离线包已安装，请回到 OddlyVoice 重试";
+        } catch {
+          if (packRequest !== id) return;
+          install.disabled = false;
+          state.textContent = "下载失败，请检查网络后重试";
+        }
+      };
+    } else {
+      text = status === "downloading" ? "离线包下载中，请稍后重试" : "浏览器没有可用的 " + language + " 离线包";
+    }
+  } catch (e) { text = "无法检查离线包 · " + e.message; }
+  if (packRequest !== id || socket.readyState !== WebSocket.OPEN) return;
+  state.textContent = text;
+  socket.send(JSON.stringify({id,type:"error",text}));
+}
+function start({id,language,localOnly}) {
+  clear(true);
+  packRequest = null;
+  install.hidden = true;
+  const rec = new Recognition();
+  if (localOnly) {
+    if ("processLocally" in rec) rec.processLocally = true;
+    if (rec.processLocally !== true) {
+      socket.send(JSON.stringify({id,type:"error",text:"无法启用浏览器本机识别"}));
+      return;
+    }
+  }
+  const dest = context.createMediaStreamDestination();
+  dest.channelCount = 1;
+  const s = current = {id,rec,dest,track:dest.stream.getAudioTracks()[0],nodes:new Set(),
+    next:0, started:false, stopped:false, finishing:false, final:""};
+  rec.lang = language || navigator.language;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onstart = () => {
+    if (current !== s) return;
+    s.started = true;
+    clearTimeout(s.startTimer);
+    finish(s);
+  };
+  rec.onresult = event => {
+    const results = Array.from(event.results);
+    s.final = results.filter(r => r.isFinal).map(r => r[0].transcript).join("");
+    report(s,"partial",results.map(r => r[0].transcript).join(""));
+  };
+  rec.onerror = ({error}) => report(s, "error", ({
+    network: "浏览器无法连接语音服务（network）",
+    "not-allowed": "浏览器未允许识别（not-allowed）",
+    "service-not-allowed": "浏览器语音服务不可用（service-not-allowed）",
+    "language-not-supported": "语音服务不支持此语言（language-not-supported）",
+  })[error] || error);
+  rec.onend = () => s.finishing ? report(s,"final",s.final) : report(s,"error","识别服务提前结束");
+  state.textContent = "正在听写…";
+  s.startTimer = setTimeout(() => report(s,"error","浏览器语音服务未启动"), 8000);
+  rec.start(s.track);
+}
+function finish(s) {
+  if (s === current && s.started && s.stopped && !s.nodes.size && !s.finishing) {
+    s.finishing = true;
+    s.rec.stop();
+  }
+}
+function enqueue(s,frame) {
+  // Feed the track immediately. Some recognizers wait for audio before onstart.
+  if (frame.byteLength < 2) return;
+  if (s.nodes.size >= 150) return report(s,"error","音频处理过慢");
+  const pcm = new DataView(frame);
+  const buf = context.createBuffer(1,Math.floor(frame.byteLength / 2),16000);
+  const out = buf.getChannelData(0);
+  for (let i=0;i<out.length;i++) out[i] = pcm.getInt16(i*2,true) / 32768;
+  const node = context.createBufferSource();
+  node.buffer = buf;
+  node.connect(s.dest);
+  s.nodes.add(node);
+  node.onended = () => { s.nodes.delete(node); finish(s); };
+  if (s.next <= context.currentTime) s.next = context.currentTime + .045;
+  node.start(s.next);
+  s.next += buf.duration;
+}
+button.onclick = async () => {
+  if (socket) { socket.close(); return; }
+  button.disabled = true;
+  try {
+    // Match the host PCM rate. Resampling each 20 ms source independently can
+    // superimpose adjacent frames at 48 kHz and double the signal peak.
+    context = new AudioContext({sampleRate:16000});
+    await context.resume();
+    socket = new WebSocket("ws://" + location.host + "/pair/" + token);
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => {
+      socket.send("ready");
+      button.textContent = "断开连接";
+      button.disabled = false;
+      state.textContent = "已连接，请保持本页开启";
+    };
+    socket.onclose = () => {
+      clear(true);
+      packRequest = null;
+      install.hidden = true;
+      context.close();
+      state.textContent = "已断开，请从 OddlyVoice 重新连接";
+      button.disabled = true;
+    };
+    socket.onmessage = ({data}) => {
+      try {
+        if (data instanceof ArrayBuffer) { if (current) enqueue(current,data); return; }
+        const msg = JSON.parse(data);
+        if (msg.type === "ping") socket.send("pong");
+        if (msg.type === "checkLocal") void checkLocal(msg);
+        if (msg.type === "start") start(msg);
+        if (msg.type === "abort" && current) { clear(true); state.textContent = "已连接，请保持本页开启"; }
+        if (msg.type === "stop" && current) { current.stopped = true; finish(current); }
+      } catch(e) {
+        if (current) report(current,"error",e.message);
+        else socket.close();
+      }
+    };
+  } catch(e) {
+    if (context) { context.close().catch(() => {}); context = null; }
+    socket = null;
+    button.disabled = false;
+    state.textContent = "无法启动音轨 · " + e.message;
+  }
+};
+</script>
+</html>

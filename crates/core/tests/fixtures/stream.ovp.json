@@ -1,0 +1,18 @@
+{
+  "ovpp": 1,
+  "id": "fixture-stream",
+  "name": "本机流式测试",
+  "version": "1.0.0",
+  "iconSvg": "<svg viewBox='0 0 24 24' fill='currentColor'><circle cx='12' cy='12' r='8'/></svg>",
+  "permissions": { "domains": ["127.0.0.1"] },
+  "configSchema": [{ "key": "port", "label": "端口", "type": "number", "required": true }],
+  "transport": {
+    "protocol": "ws-stream",
+    "url": "ws://127.0.0.1:{{config.port}}/stream?language=zh",
+    "chunkMs": 20,
+    "endMessage": "{\"type\":\"eof\"}",
+    "typePath": "type",
+    "partialPath": "text",
+    "finalPath": "text"
+  }
+}
