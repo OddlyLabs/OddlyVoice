@@ -40,9 +40,9 @@
 ### `Windows release`
 发版时先执行全量单元测试并生成便携版、安装版、`latest.json` 和 `SHA256SUMS.txt`。更新清单经签名和客户端验证后，产物才会上传到 GitHub Releases。支持以下三种触发方式。
 
-1. **改版本号推送即自动发版（推荐）**：修改根目录 `Cargo.toml` 的 `[workspace.package].version` 并推送到 `master`，流水线检测到对应 `v<version>` 标签尚未发布时，自动创建标签并发布 Release。
+1. **推送新版本**。修改根目录 `Cargo.toml` 的 `[workspace.package].version`，运行 `cargo check --workspace` 并一同提交更新后的 `Cargo.lock`。推送到 `master` 或 `main` 后，工作流比较推送前后的版本号。版本变化且远端没有对应的 `v<version>` 标签时，自动构建、创建标签并发布 Release。同版本的普通提交会跳过发布。
 2. **推送版本标签发版**：推送与 `Cargo.toml` 版本一致的 `v*` 标签（如 `git tag v0.1.7 && git push origin v0.1.7`）。
-3. **手动触发（`workflow_dispatch`）**：在 GitHub Actions 页面点击 **Run workflow**，支持选择预发行版或强制重发当前版本资产。
+3. **手动触发**。在 GitHub Actions 的 **Windows release** 页面点击 **Run workflow**。勾选 `dry_run` 可验证打包、签名和客户端验签，不创建标签或发布文件。此选项优先于强制重发。正式执行时可选预发行版或强制重发当前版本资产。
 
 签名配置缺失时，分支推送会跳过自动发版，仍会运行 Rust CI。通过标签或手动触发的发版会明确报错，提示补齐配置。
 

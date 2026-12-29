@@ -9,6 +9,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: '仅验证打包、签名和客户端验签，不创建标签或 Release'
+        type: boolean
+        default: false
       prerelease:
         description: '发布为预发行版 (Pre-release)'
         type: boolean
@@ -19,7 +23,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release
@@ -44,26 +48,22 @@ jobs:
         env:
           HAS_SIGNING_KEY: ${{ secrets.ODDLYVOICE_SIGNING_KEY != '' }}
           HAS_UPDATE_PUBLIC_KEYS: ${{ vars.ODDLYVOICE_UPDATE_PUBLIC_KEYS != '' }}
+          BEFORE: ${{ github.event.before }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
-          VERSION=$(awk '
-            /^\[workspace\.package\]/ { in_pkg=1; next }
-            /^\[/ { in_pkg=0 }
-            in_pkg && /^version[[:space:]]*=/ {
-              gsub(/^version[[:space:]]*=[[:space:]]*"/, "")
-              gsub(/".*$/, "")
-              print
-              exit
-            }
-          ' Cargo.toml)
+          workspace_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])'
+          }
+          VERSION=$(workspace_version < Cargo.toml)
           if [ -z "$VERSION" ]; then
             echo "::error::无法从 Cargo.toml 的 [workspace.package] 解析 version"
             exit 1
           fi
           TAG="v${VERSION}"
-          EVENT="${{ github.event_name }}"
-          REF="${{ github.ref }}"
-          REF_NAME="${{ github.ref_name }}"
+          EVENT="$GITHUB_EVENT_NAME"
+          REF="$GITHUB_REF"
+          REF_NAME="$GITHUB_REF_NAME"
           FORCE="${{ inputs.force_republish || false }}"
           INPUT_PRE="${{ inputs.prerelease || false }}"
 
@@ -93,7 +93,13 @@ jobs:
             fi
             SHOULD_RELEASE="true"
           elif [ "$EVENT" = "push" ]; then
-            if remote_tag_exists; then
+            PREVIOUS=""
+            if [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]]; then
+              PREVIOUS=$(git show "$BEFORE:Cargo.toml" | workspace_version)
+            fi
+            if [ "$PREVIOUS" = "$VERSION" ]; then
+              echo "工作区版本仍为 $TAG，跳过自动发布。"
+            elif remote_tag_exists; then
               echo "标签 ${TAG} 已存在，跳过自动发布。"
               SHOULD_RELEASE="false"
             else
@@ -101,7 +107,7 @@ jobs:
               SHOULD_RELEASE="true"
             fi
           elif [ "$EVENT" = "workflow_dispatch" ]; then
-            if [ "$FORCE" = "true" ]; then
+            if [ "$DRY_RUN" = "true" ] || [ "$FORCE" = "true" ]; then
               SHOULD_RELEASE="true"
             elif remote_tag_exists; then
               echo "标签 ${TAG} 已存在；如需覆盖资产请勾选 force_republish。"
@@ -128,6 +134,8 @@ jobs:
 
   build-windows:
     name: Build and publish Windows release
+    permissions:
+      contents: write
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -175,6 +183,7 @@ jobs:
           $env:ODDLYVOICE_TEST_MANIFEST = (Resolve-Path dist/latest.json).Path
           cargo test --locked -p oddly-voice updater::tests::verify_release_manifest -- --ignored --exact
       - name: Publish GitHub Release
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
