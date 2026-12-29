@@ -145,6 +145,7 @@ pub struct CompareModel {
 /// 推送给 GPUI 前端的实时事件
 #[derive(Clone, Debug)]
 pub enum UiEvent {
+    Timing(crate::timing::Sample),
     ControllerStopped,
     HookStatus(bool),
     PluginInstallFinished(Result<Box<InstalledPlugin>, String>),
@@ -230,12 +231,13 @@ pub enum UiEvent {
 }
 
 pub enum Msg {
+    SetTiming(Option<u64>),
     #[cfg(test)]
     SimulatedFailure,
     Hot(HotEvent),
-    /// 录音会话实时电平（附带会话代数，避免空闲电平表串扰静音停录）
+    /// 每次续录都有独立轮次，丢弃上一段迟到的电平。
     RecLevel {
-        generation: u64,
+        recorder_gen: u64,
         level: f32,
     },
     /// 音频设置页空闲电平表电平

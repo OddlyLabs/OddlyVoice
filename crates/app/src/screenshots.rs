@@ -267,6 +267,48 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
         );
         Ok(())
     })?;
+    anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.timing.enabled()));
+    window.click("timing-toggle", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.timing.enabled()));
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            for i in 0..crate::timing::LIMIT as u64 {
+                h.apply_ui_event(UiEvent::Timing(h.timing.preview_sample(i)), cx);
+            }
+        })
+    });
+    window.save("timing", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| {
+        h.timing
+            .groups()
+            .next()
+            .is_some_and(|(_, samples)| samples.len() == crate::timing::LIMIT)
+    }));
+    window.check(cx, |w| {
+        let card = w
+            .find(("timing-result", crate::timing::Route::Paste as usize))
+            .bounds();
+        anyhow::ensure!(
+            card.origin.y + card.size.height <= w.viewport_size().height,
+            "听写统计在常规窗口中未完整显示"
+        );
+        Ok(())
+    })?;
+    resize(handle, 720., 540., cx).await?;
+    window.save("timing-compact", cx)?;
+    window.check(cx, |w| {
+        let card = w
+            .find(("timing-result", crate::timing::Route::Paste as usize))
+            .bounds();
+        anyhow::ensure!(card.origin.x + card.size.width <= w.viewport_size().width);
+        Ok(())
+    })?;
+    resize(handle, 1240., 780., cx).await?;
+    window.click("timing-clear", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.timing.enabled()
+        && h.timing.groups().next().is_none()));
+    window.click("timing-toggle", cx)?;
+    anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.timing.enabled()));
     window.click("settings-about-dialog", cx)?;
     window.save("about-dialog", cx)?;
     window.click("close-about", cx)?;
@@ -283,6 +325,29 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
         window.expect_selected(id, cx)?;
     }
     window.click("theme-forest", cx)?;
+    window.show_candidate_settings(cx)?;
+    window.save("candidate-appearance", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.pick_mode
+        == crate::settings::PickMode::Compact));
+    window.click("pick-mode", cx)?;
+    window.choose_menu_item("始终展开 · 手动选择", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.pick_mode
+        == crate::settings::PickMode::Expanded));
+    window.click("pick-mode", cx)?;
+    window.choose_menu_item("紧凑胶囊 · 说完展开", cx)?;
+    window.click("pick-intelligence", cx)?;
+    window.expect_selected("settings-intelligence", cx)?;
+    window.click("jev-mode", cx)?;
+    window.choose_menu_item("本地定稿（离线）", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| {
+        let s = &h.snapshot_settings;
+        s.pick_mode == crate::settings::PickMode::Compact
+            && s.jev.mode == oddly_core::jev::JevMode::Local
+    }));
+    window.save("intelligence-local", cx)?;
+    window.click("jev-mode", cx)?;
+    window.choose_menu_item("关闭", cx)?;
+    anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.snapshot_settings.jev.is_active()));
     for (id, name) in [("settings-audio", "audio"), ("settings-keys", "shortcuts")] {
         window.click(id, cx)?;
         window.save(name, cx)?;
@@ -395,16 +460,18 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
         Ok(())
     })?;
     window.click("dock-engines", cx)?;
-    window.click("eng-overlay", cx)?;
-    window.expect_selected("eng-overlay", cx)?;
+    window.expect_selected("eng-compare", cx)?;
     window.check(cx, |w| {
-        anyhow::ensure!(
-            w.find("pick-mode").visible(),
-            "候选浮窗选项应在插件管理内可用"
-        );
+        anyhow::ensure!(w.try_find("eng-overlay").is_none());
         Ok(())
     })?;
+    window.click("open-settings", cx)?;
+    window.click("settings-section", cx)?;
+    window.choose_menu_item("外观与主题", cx)?;
+    window.show_candidate_settings(cx)?;
     window.save("channel-preferences-compact", cx)?;
+    window.click("back-to-app", cx)?;
+    window.expect_selected("eng-compare", cx)?;
     window.click("eng-add", cx)?;
     capture_plugin_import(&window, &hub, &mut ui_events, cx).await?;
     resize(handle, 1240., 780., cx).await?;
@@ -453,6 +520,27 @@ impl PreviewWindow {
     fn expect_selected(&self, id: &'static str, cx: &mut AsyncApp) -> anyhow::Result<()> {
         self.check(cx, |w| {
             anyhow::ensure!(w.find(id).selected() == Some(true), "{id} 未选中");
+            Ok(())
+        })
+    }
+
+    fn show_candidate_settings(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.update(cx, |w, cx| {
+            settle(w, cx);
+            let offset = px(200.) - w.find("pick-mode").bounds().origin.y;
+            w.scroll(
+                "theme-select",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), offset)),
+                cx,
+            );
+            Ok(())
+        })?;
+        self.check(cx, |w| {
+            anyhow::ensure!(w.find("pick-mode").visible() && w.find("pick-intelligence").visible());
+            for id in ["pick-dock-edge", "点击选项框外自动关闭", "按选用次数排序"]
+            {
+                anyhow::ensure!(w.try_find(id).is_some());
+            }
             Ok(())
         })
     }

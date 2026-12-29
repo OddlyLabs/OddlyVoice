@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 故障排查"
+  short_description: "定位 OddlyVoice 偶发故障，复现热键、音频、异步回调、焦点和文字交付异常。"
+  default_prompt: "使用 $oddly-debug 用隔离用例复现所述问题，定位原因，完成最小修复并复测。"

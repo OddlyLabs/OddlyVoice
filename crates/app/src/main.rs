@@ -11,6 +11,7 @@ mod notices;
 mod screenshots;
 mod settings;
 mod sound;
+mod timing;
 mod tray;
 mod ui;
 mod updater;

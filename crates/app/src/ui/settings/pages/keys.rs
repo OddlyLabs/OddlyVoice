@@ -123,7 +123,10 @@ impl SettingsView {
         }
         body.child(section(ui, "候选面板")).child(note(
             ui,
-            "长按多渠道默认开启「按住悬停 · 松手即选」；展开后也可用 ↑ ↓ 选择、Enter 确认或数字键 1–9，Tab 查看历史，Esc 取消。",
+            format!(
+                "当前多渠道模式为「{}」。面板展开后可用 ↑ ↓ 选择、Enter 确认，或按数字键 1–9 直接选择。按 Tab 查看历史，按 Esc 取消。",
+                s.pick_mode.label()
+            ),
         ))
     }
 }

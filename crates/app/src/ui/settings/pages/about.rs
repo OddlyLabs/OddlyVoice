@@ -1,5 +1,8 @@
 use super::{note, section, setting, title};
+use crate::timing::{LIMIT, METRICS, Summary};
 use crate::ui::settings::*;
+#[cfg(feature = "screenshots")]
+use gpui_kit::TestSupportExt as _;
 use oddly_platform as pf;
 
 impl SettingsView {
@@ -131,6 +134,7 @@ impl SettingsView {
             .pt(ui.s(14.))
             .child(title(ui, "关于"))
             .child(hero)
+            .child(self.timing_card(ui, hub, cx))
             .child(section(ui, "开源与链接"))
             .child(repo_card)
             .child(setting(
@@ -171,6 +175,92 @@ impl SettingsView {
                         )),
                 ),
             )
+    }
+
+    fn timing_card(&self, ui: QTheme, hub: &AppHub, cx: &Context<Self>) -> Div {
+        let state = self.hub.clone();
+        let stats = &hub.timing;
+        let enabled = stats.enabled();
+        let toggle = ui
+            .switch("timing-toggle", "听写耗时统计", SwitchSize::Medium, enabled)
+            .on_change(move |on, _, _, cx| state.update(cx, |h, cx| h.reset_timing(on, cx)));
+        let mut controls = row().gap(ui.s(12.));
+        if enabled {
+            controls = controls.child(
+                ui.button("timing-clear", Variant::Outline, Size::Small)
+                    .child("清空统计")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.hub.update(cx, |h, cx| h.reset_timing(true, cx))
+                    })),
+            );
+        }
+        let mut body = column().flex_shrink_0().gap(ui.s(10.)).child(setting(
+            ui,
+            "听写耗时统计",
+            format!("每类只保留最近 {LIMIT} 次成功交付的耗时。仅存于内存，关闭统计或退出即清空。"),
+            controls.child(toggle),
+        ));
+        if !enabled {
+            return body;
+        }
+        if stats.groups().next().is_none() {
+            return body.child(note(
+                ui,
+                "请用快捷键向其他应用听写。草稿、渠道对比和仅复制到剪贴板的结果不计入统计。",
+            ));
+        }
+        for (route, group) in stats.groups() {
+            let header = row()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(route.label()))
+                .child(ui.badge(format!("{} 次", group.len()), Tone::Info));
+            let mut card = ui
+                .card()
+                .id(("timing-result", route as usize))
+                .p(ui.s(14.))
+                .gap(ui.s(8.))
+                .child(header)
+                .child(
+                    timing_row(
+                        ui,
+                        "阶段（毫秒）",
+                        ["样本", "最近", "P50", "P95", "P99"].map(str::to_owned),
+                    )
+                    .text_color(ui.subtle()),
+                );
+            for (i, name) in METRICS.iter().enumerate() {
+                let summary = Summary::for_metric(group, i);
+                let ms = |t: Option<std::time::Duration>| match t {
+                    Some(d) if d.as_millis() == 0 => "<1".into(),
+                    Some(d) => d.as_millis().to_string(),
+                    None => "—".into(),
+                };
+                let line = timing_row(
+                    ui,
+                    name,
+                    [
+                        summary.count.to_string(),
+                        ms(summary.last),
+                        ms(summary.p50),
+                        ms(summary.p95),
+                        ms(summary.p99),
+                    ],
+                );
+                card = card.child(if i + 1 == METRICS.len() {
+                    line.border_t_1()
+                        .border_color(ui.role("border-quaternary"))
+                        .pt(ui.s(8.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui.primary())
+                } else {
+                    line
+                });
+            }
+            #[cfg(feature = "screenshots")]
+            let card = card.test_support();
+            body = body.child(card);
+        }
+        body.child(note(ui, "P50 为中位数。P95 和 P99 分别在 20 和 100 个有效样本后显示。交付完成以应用收到成功结果为准，目标窗口显示可能稍晚。"))
     }
 
     fn update_card(&self, ui: QTheme, hub: &AppHub, cx: &Context<Self>) -> Div {
@@ -322,4 +412,17 @@ impl SettingsView {
                 .child(action_el),
         )
     }
+}
+
+fn timing_row(ui: QTheme, label: &'static str, values: [String; 5]) -> Div {
+    row()
+        .w_full()
+        .text_size(ui.fs(12.))
+        .gap(ui.s(4.))
+        .child(div().w(ui.s(132.)).child(label))
+        .children(
+            values
+                .into_iter()
+                .map(|value| div().flex_1().min_w_0().text_right().child(value)),
+        )
 }

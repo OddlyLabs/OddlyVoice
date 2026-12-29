@@ -247,8 +247,20 @@ impl SettingsView {
 
         let mut jev_card = ui.card().p(ui.s(16.)).gap(ui.s(12.)).child(setting(
             ui,
-            "定稿方式",
-            "本地定稿可合并多路结果。System One 和 YCE 从已有渠道中选择一条原文。",
+            "自动择优并填入",
+            if s.llm.is_configured() {
+                "当前优先使用下方的 LLM 融合。关闭「融合定稿」后，这里的选择才会生效。"
+            } else {
+                match s.jev.mode {
+                    JevMode::Off => "当前需手选。选择「本地定稿（离线）」即可在本机自动择优。",
+                    JevMode::Local => {
+                        "多渠道结果有足够共识时直接填入输入框，分歧较大时展开列表供你选择。"
+                    }
+                    JevMode::Official | JevMode::Yce => {
+                        "由决策模型选出一条原文填入输入框。请先配置并测试服务。"
+                    }
+                }
+            },
             self.choose(
                 ui,
                 "jev-mode",
@@ -269,12 +281,10 @@ impl SettingsView {
             ),
         ));
         if s.jev.mode == JevMode::Local {
-            jev_card = jev_card
-                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
-                .child(note(
-                    ui,
-                    "定稿在本机完成，识别渠道仍按各自配置运行。多数已启用渠道一致时可以提前上屏。等待结束后，至少三路有效结果才会尝试按片段合并。数字、常见否定词或无法确认的分歧交给你手选。",
-                ));
+            jev_card = jev_card.child(note(
+                ui,
+                "定稿在本机完成，识别渠道仍按各自配置运行。多数已启用渠道一致时可以提前上屏。等待结束后，至少三路有效结果才会尝试按片段合并。数字、常见否定词或无法确认的分歧交给你手选。",
+            ));
         } else if s.jev.mode == JevMode::Official {
             jev_card = jev_card
                 .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
@@ -419,13 +429,9 @@ impl SettingsView {
             .pt(ui.s(12.))
             .gap(ui.s(12.))
             .child(title(ui, "多渠道智能定稿"))
-            .child(note(
-                ui,
-                "已开启并配置的 LLM 融合优先使用。想在本机合并多路结果，请关闭 LLM 融合并选择「本地定稿（离线）」。",
-            ))
-            .child(llm_card)
-            .child(section(ui, "智能选择"))
             .child(jev_card)
+            .child(section(ui, "LLM 融合"))
+            .child(llm_card)
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) {

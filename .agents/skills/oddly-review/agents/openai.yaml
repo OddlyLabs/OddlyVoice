@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 改动审查"
+  short_description: "审查 OddlyVoice 的补丁、提交或分支，核对行为回归、测试证据和发布影响。"
+  default_prompt: "使用 $oddly-review 审查当前改动，用可复现的证据说明问题、影响和缺失的验证。"

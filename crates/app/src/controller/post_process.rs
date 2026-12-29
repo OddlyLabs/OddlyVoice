@@ -174,7 +174,7 @@ impl Controller {
                         source_provider: None,
                     });
                 }
-                self.choose_final();
+                self.choose_final(crate::timing::Route::Automatic);
                 return;
             }
             None if !settled => return,
@@ -452,7 +452,7 @@ impl Controller {
         };
 
         if should_auto {
-            self.choose_final();
+            self.choose_final(crate::timing::Route::Automatic);
         } else {
             if let Session::Pick(pick) = &mut self.session {
                 pick.expanded = true;

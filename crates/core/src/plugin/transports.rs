@@ -34,29 +34,49 @@ const MAX_WYOMING_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
 /// 本地子进程 stderr 尾部诊断缓存上限
 const MAX_STDERR_TAIL_BYTES: usize = 2048;
 
+async fn connect_loopback(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    // Windows 在 localhost 上可能优先尝试 IPv6，单栈桥接不应等另一地址超时。
+    if host.eq_ignore_ascii_case("localhost") {
+        let attempts = ["127.0.0.1", "::1"].map(|ip| Box::pin(TcpStream::connect((ip, port))));
+        return futures_util::future::select_ok(attempts)
+            .await
+            .map(|(tcp, _)| tcp);
+    }
+    TcpStream::connect((host.trim_matches(['[', ']']), port)).await
+}
+
 async fn connect_ws(
     parsed: &Url,
     req: tokio_tungstenite::tungstenite::handshake::client::Request,
     timeout_secs: u64,
 ) -> Result<crate::ws::Ws> {
-    let result = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        tokio_tungstenite::connect_async_with_config(req, None, true),
-    )
-    .await
+    // Windows 在回环端口无人监听时可能等两秒才返回拒绝连接，晚于录音队列溢出。
+    // 只限制本机 TCP 建连，保留原有的 TLS 和 WebSocket 握手预算。
+    let host = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or_default();
+    let result = if super::is_loopback_host(host) {
+        let tcp = tokio::time::timeout(Duration::from_secs(1), connect_loopback(host, port))
+            .await
+            .map_err(|_| anyhow!("本地语音服务 {host}:{port} 连接超时，请启动桥接服务并核对端口"))?
+            .with_context(|| {
+                format!("本地语音服务 {host}:{port} 连接失败，请启动桥接服务并核对端口")
+            })?;
+        tcp.set_nodelay(true)?;
+        tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            tokio_tungstenite::client_async_tls(req, tcp),
+        )
+        .await
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            tokio_tungstenite::connect_async_with_config(req, None, true),
+        )
+        .await
+    }
     .map_err(|_| anyhow!("连接流式语音服务超时"))?;
     match result {
         Ok((ws, _)) => Ok(ws),
-        Err(tokio_tungstenite::tungstenite::Error::Io(err))
-            if err.kind() == std::io::ErrorKind::ConnectionRefused
-                && parsed.host_str().is_some_and(super::is_loopback_host) =>
-        {
-            let host = parsed.host_str().unwrap_or_default();
-            let port = parsed.port_or_known_default().unwrap_or_default();
-            bail!(
-                "本地语音服务 {host}:{port} 拒绝连接，请启动桥接服务并核对端口，或导入支持自动启动的 Stdio 插件"
-            );
-        }
         Err(e) => bail!("连接流式语音服务失败：{e}"),
     }
 }
@@ -350,15 +370,10 @@ impl PluginEngine {
                 if has_fresh_warm_ws(&warm_key) {
                     return;
                 }
-                let Ok((_, req)) = self.build_ws_request(&url_str, headers, "") else {
+                let Ok((parsed, req)) = self.build_ws_request(&url_str, headers, "") else {
                     return;
                 };
-                if let Ok(Ok((ws, _))) = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tokio_tungstenite::connect_async_with_config(req, None, true),
-                )
-                .await
-                {
+                if let Ok(ws) = connect_ws(&parsed, req, 5).await {
                     put_warm_ws(warm_key, self.plugin.manifest.id.clone(), ws);
                 }
             }
@@ -1079,6 +1094,12 @@ async fn describe_asr<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         writer.write_all(b"{\"type\":\"describe\"}\n").await?;
         writer.flush().await?;
         let (header, data) = read_wyoming_message(reader).await?;
+        if header["type"] == "error" {
+            bail!(
+                "{}",
+                data["text"].as_str().unwrap_or("Wyoming 服务端返回错误")
+            );
+        }
         if header["type"] != "info" {
             bail!("未收到 Wyoming info 响应");
         }
@@ -1210,6 +1231,49 @@ async fn write_wyoming_audio_chunk<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn localhost_supports_an_ipv4_only_bridge() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_loopback("localhost", addr.port()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
+    async fn wyoming_probe_surfaces_adapter_error() {
+        let mut input = &b"{\"type\":\"error\",\"data\":{\"text\":\"login required\"}}\n"[..];
+        let err = describe_asr(
+            &mut BufReader::new(&mut input),
+            &mut tokio::io::sink(),
+            "Stdio",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "login required");
+    }
+
+    #[tokio::test]
+    async fn missing_local_bridge_reports_endpoint_before_audio_overflows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let url = Url::parse(&format!("ws://{addr}/stream")).unwrap();
+        let req = url.as_str().into_client_request().unwrap();
+        let budget = Duration::from_millis(20 * crate::AUDIO_QUEUE_FRAMES as u64);
+        let error = tokio::time::timeout(budget, connect_ws(&url, req, 10))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&addr.to_string()) && error.contains("启动桥接服务"));
+    }
 
     #[tokio::test]
     async fn wyoming_stream_stops_before_reusing_the_writer() {

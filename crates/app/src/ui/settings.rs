@@ -270,6 +270,7 @@ impl SettingsView {
                             && this.page() != Compare) => {}
                 HubChanged::Pick | HubChanged::Hud
                     if !this.window_visible || this.page() != Draft => {}
+                HubChanged::Timing if !this.window_visible || this.page() != About => {}
                 HubChanged::Compare if !this.window_visible || this.page() != Compare => {}
                 HubChanged::Settings => {
                     let (s, notice_seq, notice_msg) = {
@@ -1126,7 +1127,6 @@ impl SettingsView {
             Draft => self.editor(ui, hub, w, cx),
             InstalledPlugins => self.installed_plugins(ui, hub, content_w, cx),
             AddPlugins => self.add_plugins(ui, hub, cx),
-            CandidateOverlay => self.candidate_overlay_preferences(ui, &hub.snapshot_settings),
             History => self.history(ui, hub, cx),
             Compare => self.compare(ui, hub, cx),
             Audio => self.audio(ui, hub, cx),

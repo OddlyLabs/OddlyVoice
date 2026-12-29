@@ -20,6 +20,7 @@ use crate::settings::{
     provider_needs_login, provider_short, provider_title,
 };
 use crate::sound;
+use crate::timing::{Route, Trace};
 use futures_util::FutureExt;
 use oddly_core::Engine;
 use oddly_core::audio::Recorder;
@@ -77,6 +78,9 @@ struct PendingDraft {
     record: bool,
 }
 
+#[cfg(test)]
+type PasteRequest = (String, std::sync::mpsc::Sender<PasteOutcome>);
+
 pub struct Controller {
     settings: Arc<RwLock<Settings>>,
     settings_rev: Arc<AtomicU64>,
@@ -109,6 +113,8 @@ pub struct Controller {
     draft_seq: u64,
     pending_drafts: std::collections::HashMap<u64, PendingDraft>,
     last_delivery: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    paste_stub: Option<UnboundedSender<PasteRequest>>,
     pending_pastes: usize,
     restarting: bool,
     timeout_token: u64,
@@ -118,6 +124,8 @@ pub struct Controller {
     recording: bool,
     auto_stop: bool,
     volume_ducked: bool,
+    timing_epoch: Option<u64>,
+    trace: Option<Trace>,
     silence_clock: SilenceClock,
     last_multi_candidates: Arc<RwLock<Vec<CandidateInput>>>,
 }
@@ -222,6 +230,8 @@ impl Controller {
             draft_seq: 0,
             pending_drafts: Default::default(),
             last_delivery: None,
+            #[cfg(test)]
+            paste_stub: None,
             pending_pastes: 0,
             restarting: false,
             timeout_token: 0,
@@ -231,6 +241,8 @@ impl Controller {
             recording: false,
             auto_stop: false,
             volume_ducked: false,
+            timing_epoch: None,
+            trace: None,
             silence_clock: SilenceClock::new(Instant::now()),
             last_multi_candidates,
         }
@@ -458,6 +470,10 @@ impl Controller {
         match m {
             #[cfg(test)]
             Msg::SimulatedFailure => panic!("controller test"),
+            Msg::SetTiming(epoch) => {
+                self.timing_epoch = epoch;
+                self.trace = None;
+            }
             Msg::CheckRestart { rev, mut result } => {
                 if result.is_ok()
                     && (!self.session.is_idle()
@@ -482,7 +498,13 @@ impl Controller {
             }
             Msg::DraftToggle if self.session.is_draft() => self.end(),
             Msg::DraftCancel if self.session.is_draft() => self.abort(None),
-            Msg::RecLevel { generation, level } if generation == self.generation => {
+            Msg::RecLevel {
+                recorder_gen,
+                level,
+            } if self.recording && recorder_gen == self.recorder_gen => {
+                if let Some(trace) = &mut self.trace {
+                    trace.level();
+                }
                 let _ = self.ui_tx.send(UiEvent::Level(level));
                 self.check_silence(level);
             }
@@ -567,7 +589,7 @@ impl Controller {
                 if matches!(&self.session, Session::Pick(p)
                 if p.session_id == session && !p.history_open) =>
             {
-                self.choose_final()
+                self.choose_final(Route::Manual)
             }
             Msg::PickHistory(session, id)
                 if matches!(&self.session, Session::Pick(p)
@@ -1297,11 +1319,34 @@ impl Controller {
         }
     }
 
+    fn start_timing(&mut self, is_resume: bool) {
+        if !is_resume {
+            self.trace = self
+                .timing_epoch
+                .filter(|_| {
+                    !self.session.is_draft() && !matches!(self.session, Session::Compare(_))
+                })
+                .map(Trace::new);
+        }
+    }
+
+    fn level_callback(&self) -> impl Fn(f32) + Send + Sync + use<> {
+        let tx = self.tx.clone();
+        let recorder_gen = self.recorder_gen;
+        move |level| {
+            let _ = tx.send(Msg::RecLevel {
+                recorder_gen,
+                level,
+            });
+        }
+    }
+
     /// 启动麦克风采集并与识别引擎建连并行执行：
     /// 1) 优先零延迟接管常驻热备流（冲刷按下前 200ms + 阈值等待期预录帧）；
     /// 2) 其次接管按键按下时已就绪或在途的临时预采流；
     /// 3) 均不可用时回落异步冷启动。
     fn start_recorder_async(&mut self, targets: Vec<(String, usize)>, is_resume: bool) {
+        self.start_timing(is_resume);
         self.meter_token = self.meter_token.wrapping_add(1);
         self.meter_starting = false;
         if let Some(old_meter) = self.meter.take() {
@@ -1338,23 +1383,17 @@ impl Controller {
 
         // 快路径 1：零延迟接管常驻热备流
         if let Some(sb) = self.standby.take() {
-            if sb.mic_setting == mic && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) {
-                let level_tx = self.tx.clone();
-                if sb
+            if sb.mic_setting == mic
+                && sb.recorder.is_healthy(RECORDER_HEALTH_TIMEOUT)
+                && sb
                     .recorder
-                    .attach_live(audio_tx.clone(), move |v| {
-                        let _ = level_tx.send(Msg::RecLevel {
-                            generation,
-                            level: v,
-                        });
-                    })
+                    .attach_live(audio_tx.clone(), self.level_callback())
                     .is_ok()
-                {
-                    self.cancel_speculative();
-                    self.recorder = Some(sb.recorder);
-                    self.play_sound("start");
-                    return;
-                }
+            {
+                self.cancel_speculative();
+                self.recorder = Some(sb.recorder);
+                self.play_sound("start");
+                return;
             }
             drop_recorder_async(sb.recorder);
         }
@@ -1366,14 +1405,8 @@ impl Controller {
                 recorder,
                 ..
             }) if mic_setting == mic && recorder.is_healthy(RECORDER_HEALTH_TIMEOUT) => {
-                let level_tx = self.tx.clone();
                 if recorder
-                    .attach_live(audio_tx.clone(), move |v| {
-                        let _ = level_tx.send(Msg::RecLevel {
-                            generation,
-                            level: v,
-                        });
-                    })
+                    .attach_live(audio_tx.clone(), self.level_callback())
                     .is_ok()
                 {
                     self.speculative_token = self.speculative_token.wrapping_add(1);
@@ -1407,16 +1440,11 @@ impl Controller {
         // 兜底冷启动路径
         self.play_sound("start");
         let tx = self.tx.clone();
-        let level_tx = self.tx.clone();
+        let on_level = self.level_callback();
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                Recorder::start_with_sender(Some(&mic), audio_tx, move |v| {
-                    let _ = level_tx.send(Msg::RecLevel {
-                        generation,
-                        level: v,
-                    });
-                })
-                .map_err(|e| format!("{e:#}"))
+                Recorder::start_with_sender(Some(&mic), audio_tx, on_level)
+                    .map_err(|e| format!("{e:#}"))
             })
             .await
             .unwrap_or_else(|e| Err(format!("麦克风线程异常：{e}")));
@@ -1460,15 +1488,12 @@ impl Controller {
                     }
                     return;
                 }
-                if let Some(tx) = attach {
-                    let level_tx = self.tx.clone();
-                    if let Err(e) = r.attach_live(tx, move |level| {
-                        let _ = level_tx.send(Msg::RecLevel { generation, level });
-                    }) {
-                        drop_recorder_async(r);
-                        self.recorder_start_failed(is_resume, format!("{e:#}"));
-                        return;
-                    }
+                if let Some(tx) = attach
+                    && let Err(e) = r.attach_live(tx, self.level_callback())
+                {
+                    drop_recorder_async(r);
+                    self.recorder_start_failed(is_resume, format!("{e:#}"));
+                    return;
                 }
                 self.recorder = Some(r);
             }
@@ -1581,6 +1606,9 @@ impl Controller {
     fn stop_recording(&mut self) {
         if !std::mem::take(&mut self.recording) {
             return;
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.stop();
         }
         self.auto_stop = false;
         self.sync_picking_hook();
@@ -1967,6 +1995,11 @@ impl Controller {
                 if s.channel != provider_id || !s.segs.partial(seg, &text) {
                     return;
                 }
+                if !text.is_empty()
+                    && let Some(trace) = &mut self.trace
+                {
+                    trace.partial();
+                }
                 if let Some(t) = s.typer.as_mut() {
                     let text = s.punctuation.apply(s.segs.text(), strip);
                     t.update(&text);
@@ -1981,6 +2014,11 @@ impl Controller {
         if let Some(i) = rows.iter().position(|r| r.provider_id == provider_id)
             && segments[i].partial(seg, &text)
         {
+            if !text.is_empty()
+                && let Some(trace) = &mut self.trace
+            {
+                trace.partial();
+            }
             segments[i].text().clone_into(&mut rows[i].text);
             self.partial_dirty = true;
         }
@@ -2056,15 +2094,23 @@ impl Controller {
                 interruption = Some(self.keep_undelivered(&text, &provider_id));
             } else if let Some(mut t) = s.typer.take() {
                 let formatted = s.punctuation.apply(&text, false);
+                let timing = self
+                    .trace
+                    .take()
+                    .and_then(|trace| trace.submit(Route::Stream));
                 if t.update(&formatted) {
+                    if let Some(timing) = timing {
+                        let _ = self.ui_tx.send(UiEvent::Timing(timing.finish()));
+                    }
                     self.record_history(&formatted, &provider_id, Delivery::Sent);
                 } else {
                     interruption = Some(self.keep_undelivered(&text, &provider_id));
                 }
             } else {
-                self.deliver_text(&text, &provider_id, s.front, s.draft, true);
+                self.deliver_text(&text, &provider_id, s.front, s.draft, Some(Route::Paste));
             }
         }
+        self.trace = None;
         if let Some(e) = error {
             self.play_sound("error");
             let suffix = interruption
@@ -2395,7 +2441,7 @@ impl Controller {
 
                 if let Some(act) = immediate_action {
                     match act {
-                        ImmediatePickAction::ChooseFinal => self.choose_final(),
+                        ImmediatePickAction::ChooseFinal => self.choose_final(Route::Manual),
                         ImmediatePickAction::ChooseRow(i) => self.choose(i),
                     }
                     return;
@@ -2477,6 +2523,7 @@ impl Controller {
         }
 
         self.cancel();
+        self.trace = None;
 
         if let Some(f) = restore_front {
             f.activate();
@@ -2537,15 +2584,16 @@ impl Controller {
         provider_id: &str,
         front: Option<pf::FrontApp>,
         is_draft: bool,
-        freshly_dictated: bool,
+        route: Option<Route>,
     ) {
+        let trace = self.trace.take();
         // 面板内的听写只写到编辑器，窗口失焦时也不会误发到别的应用
         if is_draft {
             self.send_draft(text, provider_id);
             return;
         }
         let force = self.settings().force_paste_without_target;
-        let adjusted = (freshly_dictated
+        let adjusted = (route.is_some()
             && self.settings().punctuation_mode() == PunctuationMode::Smart)
             .then(|| trim_sentence_end(text))
             .flatten();
@@ -2555,13 +2603,26 @@ impl Controller {
         let tx = self.tx.clone();
         // 已确认的交付按提交顺序进行，取消下一轮录音不会丢弃上一轮的结果。
         self.pending_pastes += 1;
+        let timing = trace
+            .zip(route)
+            .and_then(|(trace, route)| trace.submit(route))
+            .map(|submission| (self.ui_tx.clone(), submission));
         let previous = self.last_delivery.take();
+        #[cfg(test)]
+        let paste_stub = self.paste_stub.clone();
         self.last_delivery = Some(tokio::spawn(async move {
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
             let payload = text_owned.clone();
             let (outcome, adjusted) = tokio::task::spawn_blocking(move || {
+                // 只替换平台调用，测试仍经过实际的排队、计时和回执处理。
+                #[cfg(test)]
+                if let Some(stub) = paste_stub {
+                    let (reply, result) = std::sync::mpsc::channel();
+                    stub.send((payload, reply)).unwrap();
+                    return (result.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+                }
                 front.map_or((PasteOutcome::Failed, None), |f| {
                     if let Some(adjusted) = adjusted {
                         f.paste_with_caret_context(&payload, force, |context| {
@@ -2574,6 +2635,11 @@ impl Controller {
             })
             .await
             .unwrap_or((PasteOutcome::Failed, None));
+            if matches!(outcome, PasteOutcome::Pasted)
+                && let Some((ui, submission)) = timing
+            {
+                let _ = ui.send(UiEvent::Timing(submission.finish()));
+            }
             let _ = tx.send(Msg::PasteFinished {
                 history_epoch,
                 text: adjusted.unwrap_or(text_owned),
@@ -2649,6 +2715,7 @@ impl Controller {
 
 impl Controller {
     fn reset_runtime(&mut self) {
+        self.trace = None;
         self.hk.picking.store(false, Ordering::Release);
         self.hk.set_pick_outside_dismiss(false);
         self.hk.set_pick_card_bounds(None);
@@ -2697,6 +2764,8 @@ enum ImmediatePickAction {
 
 #[cfg(test)]
 mod tests {
+    mod delivery;
+
     use super::*;
     use oddly_core::jev::JevMode;
     use oddly_core::plugin::builtin_plugins;
@@ -2723,6 +2792,99 @@ mod tests {
         let cands = Arc::new(RwLock::new(Vec::new()));
         let ctl = Controller::new(settings, rev, plugins, hk, tx, ui_tx, cands);
         (ctl, ui_rx)
+    }
+
+    #[tokio::test]
+    async fn timing_tracks_valid_preview_once_and_resets_across_segments() {
+        let (mut ctl, _) = make_test_controller(Settings::default());
+        seed_pick_session(&mut ctl, vec![make_row("a", RowState::Listen, "")], false);
+        let mut stats = crate::timing::Statistics::default();
+        ctl.handle(Msg::SetTiming(stats.reset(true)));
+        ctl.start_timing(false);
+        assert!(ctl.trace.is_none(), "draft sessions are excluded");
+        let Session::Pick(pick) = &mut ctl.session else {
+            unreachable!()
+        };
+        pick.draft = false;
+        ctl.start_timing(false);
+        ctl.recording = true;
+        ctl.partial("other", 0, "ignored".into());
+        ctl.partial("a", 1, "ignored".into());
+        ctl.stop_recording();
+        let first = ctl
+            .trace
+            .take()
+            .unwrap()
+            .submit(Route::Manual)
+            .unwrap()
+            .finish();
+        assert!(stats.push(first));
+        ctl.recording = true;
+        ctl.start_timing(false);
+        ctl.handle(Msg::RecLevel {
+            recorder_gen: ctl.recorder_gen,
+            level: 0.1,
+        });
+        ctl.partial("a", 0, "preview".into());
+        ctl.stop_recording();
+        ctl.start_timing(true);
+        ctl.recording = true;
+        ctl.stop_recording();
+        let second = ctl
+            .trace
+            .take()
+            .unwrap()
+            .submit(Route::Manual)
+            .unwrap()
+            .finish();
+        assert!(stats.push(second));
+        let (_, group) = stats.groups().next().unwrap();
+        for metric in [0, 1] {
+            let summary = crate::timing::Summary::for_metric(group, metric);
+            assert_eq!(summary.count, 1);
+            assert!(summary.last.is_some());
+        }
+        ctl.start_timing(false);
+        ctl.handle(Msg::SetTiming(stats.reset(true)));
+        ctl.start_timing(true);
+        assert!(
+            ctl.trace.is_none(),
+            "clearing excludes the entire active utterance"
+        );
+    }
+
+    #[tokio::test]
+    async fn timing_excludes_failed_delivery_without_a_target() {
+        let (mut ctl, mut events) = make_test_controller(Settings::default());
+        let mut trace = Trace::new(1);
+        trace.stop();
+        ctl.trace = Some(trace);
+        ctl.deliver_text("example", "local", None, false, Some(Route::Paste));
+        ctl.last_delivery.take().unwrap().await.unwrap();
+        assert!(ctl.trace.is_none());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn late_levels_cannot_start_the_next_segments_silence_timer() {
+        let (mut ctl, mut ui) = make_test_controller(Settings::default());
+        ctl.generation = 1;
+        ctl.recorder_gen = 2;
+        ctl.recording = true;
+        ctl.auto_stop = true;
+        let level = |recorder_gen| Msg::RecLevel {
+            recorder_gen,
+            level: 0.8,
+        };
+        ctl.handle(level(1));
+        assert!(!ctl.silence_clock.started);
+        assert!(ui.try_recv().is_err());
+        ctl.handle(level(2));
+        assert!(ctl.silence_clock.started);
+        assert!(matches!(ui.try_recv(), Ok(UiEvent::Level(0.8))));
+        ctl.stop_recording();
+        ctl.handle(level(2));
+        assert!(ui.try_recv().is_err());
     }
 
     #[tokio::test]

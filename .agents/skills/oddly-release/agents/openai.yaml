@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 发布前验收"
+  short_description: "对 OddlyVoice Windows 发布候选进行本地检查，核实版本、回滚和打包条件。"
+  default_prompt: "使用 $oddly-release 执行本地发布前验收，说明已通过的检查和仍需确认的发布条件。"

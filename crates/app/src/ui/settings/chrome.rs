@@ -178,9 +178,6 @@ impl SettingsView {
                                 v.go(InstalledPlugins, cx)
                             }))
                             .item(plugins("添加插件", |v, _, cx| v.go(AddPlugins, cx)))
-                            .item(plugins("候选浮窗选项", |v, _, cx| {
-                                v.go(CandidateOverlay, cx)
-                            }))
                             .item(plugins("渠道对比", |v, _, cx| v.go(Compare, cx)))
                         })
                         .separator()

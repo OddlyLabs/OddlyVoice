@@ -3,6 +3,7 @@ use super::Controller;
 use super::models::{FinalizedState, PickHistoryView, PickModel, Row, RowState, UiEvent};
 use super::session::Session;
 use crate::settings::MULTI_CHANNEL;
+use crate::timing::Route;
 use oddly_platform::Special;
 
 impl Controller {
@@ -143,7 +144,7 @@ impl Controller {
             }
             Special::Enter => {
                 if cur_sel_final && has_selectable_final {
-                    self.choose_final();
+                    self.choose_final(Route::Manual);
                 } else {
                     self.choose(cur_sel);
                 }
@@ -153,7 +154,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn choose_final(&mut self) {
+    pub(super) fn choose_final(&mut self, route: Route) {
         let (raw_text, ch, front, is_draft) = {
             let Session::Pick(pick) = &mut self.session else {
                 return;
@@ -172,7 +173,7 @@ impl Controller {
         };
         let text = self.prepare_output_text(&raw_text);
         self.cancel();
-        self.deliver_text(&text, &ch, front, is_draft, true);
+        self.deliver_text(&text, &ch, front, is_draft, Some(route));
     }
 
     pub(super) fn choose_history_item(&mut self, i: usize) {
@@ -184,7 +185,7 @@ impl Controller {
             _ => return,
         };
         self.cancel();
-        self.deliver_text(&item.text, &item.provider_id, front, is_draft, false);
+        self.deliver_text(&item.text, &item.provider_id, front, is_draft, None);
     }
 
     pub(super) fn choose(&mut self, i: usize) {
@@ -270,7 +271,12 @@ impl Controller {
             }
         });
         self.cancel();
-        self.deliver_text(&text, &pid, front, is_draft, true);
+        let route = if explicitly_chosen {
+            Route::Manual
+        } else {
+            Route::Automatic
+        };
+        self.deliver_text(&text, &pid, front, is_draft, Some(route));
     }
 
     pub(super) fn emit_pick(&mut self, shake_row: Option<usize>) {

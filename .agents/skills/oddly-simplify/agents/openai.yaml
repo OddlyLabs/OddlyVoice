@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 代码精简"
+  short_description: "对 OddlyVoice 进行保持行为的重构，减少重复逻辑、冗余状态和不必要的分配。"
+  default_prompt: "使用 $oddly-simplify 精简指定模块，保持已有行为，用回归测试和前后对比验证。"

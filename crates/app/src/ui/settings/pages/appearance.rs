@@ -487,6 +487,7 @@ impl SettingsView {
                     .child(row_top)
                     .child(row_bottom),
             )
+            .child(self.candidate_overlay_preferences(ui, s, cx))
             .child(section(ui, "字体与缩放"))
             .child(font_card)
             .child(setting(
@@ -645,5 +646,84 @@ impl SettingsView {
                     |s, v| s.dock_opacity = v,
                 ),
             ))
+    }
+
+    fn candidate_overlay_preferences(&self, ui: QTheme, s: &Settings, cx: &Context<Self>) -> Div {
+        column()
+            .gap(ui.s(10.))
+            .child(section(ui, "候选浮窗"))
+            .child(setting(
+                ui,
+                "多渠道交互模式",
+                s.pick_mode.desc(),
+                self.choose(
+                    ui,
+                    "pick-mode",
+                    s.pick_mode.label(),
+                    s.pick_mode,
+                    PickMode::ALL
+                        .into_iter()
+                        .map(|m| (m, m.label().into()))
+                        .collect(),
+                    |s, v| {
+                        s.pick_mode = v;
+                        s.pick_compact_while_recording = v != PickMode::Expanded;
+                    },
+                ),
+            ))
+            .child(setting(
+                ui,
+                "自动择优并填入",
+                auto_insert_hint(s),
+                ui.button("pick-intelligence", Variant::Outline, Size::Medium)
+                    .child("智能定稿")
+                    .on_click(cx.listener(|v, _, _, cx| v.go(Intelligence, cx))),
+            ))
+            .child(setting(
+                ui,
+                "浮窗收起位置",
+                "收起候选浮窗后停靠在屏幕顶部或底部。",
+                self.choose(
+                    ui,
+                    "pick-dock-edge",
+                    s.pick_dock_edge.label(),
+                    s.pick_dock_edge,
+                    [PickDockEdge::Bottom, PickDockEdge::Top]
+                        .into_iter()
+                        .map(|edge| (edge, edge.label().into()))
+                        .collect(),
+                    |s, v| s.pick_dock_edge = v,
+                ),
+            ))
+            .child(self.switch(
+                ui,
+                "点击选项框外自动关闭",
+                "录音结束后，点击候选选项框外部区域自动关闭弹窗。",
+                s.pick_click_outside_close,
+                |s, on| s.pick_click_outside_close = on,
+            ))
+            .child(self.switch(
+                ui,
+                "按选用次数排序",
+                "多渠道候选结果会优先显示常选渠道。关闭后恢复原顺序，暂停计数并保留已有记录。",
+                s.auto_sort_channels,
+                |s, on| s.auto_sort_channels = on,
+            ))
+    }
+}
+
+fn auto_insert_hint(s: &Settings) -> &'static str {
+    if s.llm.is_configured() {
+        if s.llm.auto_insert {
+            "当前使用 LLM 融合，定稿后直接填入输入框。"
+        } else {
+            "当前使用 LLM 融合，需手动确认。可在智能定稿中开启「自动写入」。"
+        }
+    } else if s.jev.is_active() {
+        "已开启。择优后直接填入输入框，把握不足时展开候选列表。"
+    } else if s.jev.mode != oddly_core::jev::JevMode::Off {
+        "请在智能定稿中完成优选服务配置，或改用本地定稿。"
+    } else {
+        "当前需手选。可在智能定稿中开启本地定稿，自动填入有把握的结果。"
     }
 }

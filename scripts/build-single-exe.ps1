@@ -161,7 +161,16 @@ try {
     $portableMb = [math]::Round($size / 1MB, 2)
     $releaseUrlBase = "$baseUrl/v$version"
     $mdLines = [System.Collections.Generic.List[string]]::new()
-    if ($version -eq '0.1.9') {
+    if ($version -eq '0.1.10') {
+        $mdLines.Add("## v0.1.10 更新说明")
+        $mdLines.Add("")
+        $mdLines.Add("- 新增听写耗时统计，可在「设置 → 版本与更新」开启。")
+        $mdLines.Add("- 多渠道录音默认使用紧凑候选胶囊，可在「设置 → 外观与主题」调整。")
+        $mdLines.Add("- 改进本机语音服务的连接错误提示和 Windows 系统语音识别的音频处理。")
+        $mdLines.Add("")
+        $mdLines.Add("**从 v0.1.8 或更早版本升级**的用户请手动安装新版或替换便携版。v0.1.9 起更新清单使用新的签名密钥。")
+        $mdLines.Add("")
+    } elseif ($version -eq '0.1.9') {
         $mdLines.Add("## v0.1.9 更新说明")
         $mdLines.Add("")
         $mdLines.Add("- 改进麦克风采集与尾帧处理，避免连续录音时混入上一段音频。")
@@ -182,7 +191,7 @@ try {
     $mdLines.Add("| **绿色便携版** | [$assetName]($releaseUrlBase/$assetName) | $portableMb MB | 单文件免安装，双击即可运行；内置「桌面快捷方式 / 开始菜单入口 / 固定到开始菜单」一键管理与应用内自动更新 |")
     $mdLines.Add("")
     $mdLines.Add("### 使用说明")
-    $mdLines.Add("- **应用内自动更新**：已安装版与便携版用户均可在「设置 → 关于」或托盘菜单中一键更新；开机自启默认隐藏主窗口并常驻系统托盘。")
+    $mdLines.Add("- **应用内自动更新**：已安装版与便携版用户均可在「设置 → 版本与更新」或托盘菜单中一键更新。开机自启默认隐藏主窗口并常驻系统托盘。")
     $mdLines.Add("- **插件扩展**：本仓库不包含第三方插件，用户可通过「设置 → 语音引擎 / 插件」从第三方渠道导入 OVPP v1 插件；开发者可参考 [插件开发规范](https://github.com/$RepoSlug/blob/master/docs/PLUGIN_DEVELOPMENT.md)。")
     $mdLines.Add("- **SmartScreen 提示**：开源版本暂未购买商业代码签名证书，首次运行如遇 Windows Defender 提示，请核对下方 SHA-256 后点击「更多信息 → 仍要运行」。")
     $mdLines.Add("")

@@ -284,67 +284,6 @@ impl SettingsView {
         body.child(list)
     }
 
-    pub(in crate::ui::settings) fn candidate_overlay_preferences(
-        &self,
-        ui: QTheme,
-        s: &Settings,
-    ) -> Div {
-        column()
-            .pt(ui.s(14.))
-            .gap(ui.s(10.))
-            .child(title(ui, "选择听写结果"))
-            .child(note(ui, "设置多渠道听写时如何显示和选择候选结果。"))
-            .child(setting(
-                ui,
-                "多渠道交互模式",
-                s.pick_mode.desc(),
-                self.choose(
-                    ui,
-                    "pick-mode",
-                    s.pick_mode.label(),
-                    s.pick_mode,
-                    PickMode::ALL
-                        .into_iter()
-                        .map(|m| (m, m.label().into()))
-                        .collect(),
-                    |s, v| {
-                        s.pick_mode = v;
-                        s.pick_compact_while_recording = v != PickMode::Expanded;
-                    },
-                ),
-            ))
-            .child(setting(
-                ui,
-                "浮窗收起位置",
-                "收起候选浮窗后停靠在屏幕顶部或底部。",
-                self.choose(
-                    ui,
-                    "pick-dock-edge",
-                    s.pick_dock_edge.label(),
-                    s.pick_dock_edge,
-                    [PickDockEdge::Bottom, PickDockEdge::Top]
-                        .into_iter()
-                        .map(|edge| (edge, edge.label().into()))
-                        .collect(),
-                    |s, v| s.pick_dock_edge = v,
-                ),
-            ))
-            .child(self.switch(
-                ui,
-                "点击选项框外自动关闭",
-                "录音结束后，点击候选选项框外部区域自动关闭弹窗。",
-                s.pick_click_outside_close,
-                |s, on| s.pick_click_outside_close = on,
-            ))
-            .child(self.switch(
-                ui,
-                "按选用次数排序",
-                "多渠道候选结果会优先显示常选渠道。关闭后恢复原顺序，暂停计数并保留已有记录。",
-                s.auto_sort_channels,
-                |s, on| s.auto_sort_channels = on,
-            ))
-    }
-
     fn plugin_config_drawer(
         &self,
         ui: QTheme,

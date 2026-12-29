@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubChanged {
+    Timing,
     Settings,
     Plugins,
     Level,
@@ -83,6 +84,7 @@ pub struct AppHub {
     pub shortcuts_status: pf::ShortcutsStatus,
     pub paused: bool,
     pub hooks_ready: bool,
+    pub timing: crate::timing::Statistics,
     pub draft_active: bool,
     checking_restart: bool,
     pub draft_nonempty: bool,
@@ -157,6 +159,7 @@ impl AppHub {
             snapshot_settings,
             paused: false,
             hooks_ready: true,
+            timing: Default::default(),
             draft_active: false,
             checking_restart: false,
             draft_nonempty: false,
@@ -1056,8 +1059,19 @@ impl AppHub {
         }
     }
 
+    fn reset_timing(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let epoch = self.timing.reset(enabled);
+        let _ = self.tx.send(Msg::SetTiming(epoch));
+        cx.emit(HubChanged::Timing);
+    }
+
     pub fn apply_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
         match ev {
+            UiEvent::Timing(sample) => {
+                if self.timing.push(sample) {
+                    cx.emit(HubChanged::Timing);
+                }
+            }
             UiEvent::ControllerStopped => {
                 self.recording_mode = None;
                 self.paused = true;

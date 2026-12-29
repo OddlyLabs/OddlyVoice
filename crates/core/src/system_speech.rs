@@ -206,6 +206,9 @@ mod win_imp {
         }
     }
 
+    // 松手时最后一个音节可能紧贴 EOF。只给 SAPI 补 180 ms 数字静音，无需等待计时器。
+    const END_SILENCE_BYTES: usize = 180 * 32;
+
     struct PcmReaderState {
         rx: mpsc::Receiver<AudioFrame>,
         buf: VecDeque<u8>,
@@ -272,6 +275,11 @@ mod win_imp {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if (!st.buf.is_empty() || self.pos.load(Ordering::Relaxed) != 0)
+                            && !self.cancel_flag.load(Ordering::Acquire)
+                        {
+                            st.buf.extend(std::iter::repeat_n(0, END_SILENCE_BYTES));
+                        }
                         st.eof = true;
                         self.eof_flag.store(true, Ordering::Release);
                     }
@@ -695,11 +703,15 @@ mod win_imp {
                 tx.send(Arc::from(frame)).unwrap();
             }
             drop(tx);
-            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            bytes.extend(std::iter::repeat_n(0, END_SILENCE_BYTES));
             let mut buffer = [0u8; 3040];
-            for (offset, count, status) in
-                [(0, 3040, S_OK), (3040, 160, S_FALSE), (3200, 0, S_FALSE)]
-            {
+            for (offset, count, status) in [
+                (0, 3040, S_OK),
+                (3040, 3040, S_OK),
+                (6080, 2880, S_FALSE),
+                (8960, 0, S_FALSE),
+            ] {
                 let mut n = 0;
                 let hr = unsafe {
                     stream.Read(
@@ -711,7 +723,25 @@ mod win_imp {
                 assert_eq!(hr, status);
                 assert_eq!(n as usize, count);
                 assert_eq!(buffer[..count], bytes[offset..offset + count]);
-                assert_eq!(eof.load(Ordering::Acquire), status == S_FALSE);
+                assert_eq!(eof.load(Ordering::Acquire), offset != 0);
+            }
+        }
+
+        #[test]
+        fn sapi_does_not_pad_empty_or_cancelled_input() {
+            for cancelled in [false, true] {
+                let (tx, rx) = mpsc::channel();
+                if cancelled {
+                    tx.send(Arc::from([1i16; 320])).unwrap();
+                }
+                drop(tx);
+                let stream: IStream =
+                    PcmStream::new(rx, Arc::default(), Arc::new(AtomicBool::new(cancelled))).into();
+                let mut buf = [0u8; 640];
+                let mut n = 1;
+                let status = unsafe { stream.Read(buf.as_mut_ptr().cast(), 640, Some(&mut n)) };
+                assert_eq!(status, S_FALSE);
+                assert_eq!(n, 0);
             }
         }
     }
@@ -1085,51 +1115,66 @@ mod tests {
     #[tokio::test]
     #[ignore = "需中文听写引擎，ODDLY_TEST_WAV 指向包含「天气」和「语音识别」的中文 WAV"]
     async fn windows_sapi_recognizes_speech() {
+        use std::{
+            sync::OnceLock,
+            time::{Duration, Instant},
+        };
+
         let mut wav = hound::WavReader::open(std::env::var("ODDLY_TEST_WAV").unwrap()).unwrap();
         assert_eq!(wav.spec().sample_rate, 16_000);
         assert_eq!(wav.spec().channels, 1);
+        assert_eq!(wav.spec().bits_per_sample, 16);
         let audio: Vec<i16> = wav.samples::<i16>().map(Result::unwrap).collect();
         for lang in ["", "zh-CN"] {
             let (tx, rx) = tokio::sync::mpsc::channel(crate::AUDIO_QUEUE_FRAMES);
-            let (preview, mut results) = tokio::sync::mpsc::unbounded_channel();
+            let first = Arc::new(OnceLock::new());
+            let preview = first.clone();
             let recognize = run(
                 rx,
                 Box::new(move |t| {
-                    let _ = preview.send(t.to_owned());
+                    if !t.trim().is_empty() {
+                        preview.get_or_init(Instant::now);
+                    }
                 }),
                 lang,
             );
+            let start = Instant::now();
             let feed = async {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
-                // 两种语言模式共用实时有界队列。整段 WAV 瞬间灌入会在 SAPI 初始化时触发过载保护。
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // 按音频时间轴送入有界队列，避免每帧的定时器偏差累积。
+                let mut samples = 0;
                 for part in audio.chunks(crate::audio::FRAME) {
-                    tick.tick().await;
+                    samples += part.len();
+                    let at = start + Duration::from_secs_f64(samples as f64 / 16_000.0);
+                    tokio::time::sleep_until(at.into()).await;
                     if tx.send(Arc::from(part)).await.is_err() {
                         return Err("音频通道提前关闭");
                     }
                 }
-                // 不关闭发送端，验证真实实时回调确实先于 EOF 到达。
-                let first = tokio::time::timeout(std::time::Duration::from_secs(4), results.recv())
-                    .await
-                    .map_err(|_| "未能在 EOF 前收到实时回调")?
-                    .ok_or("实时回调提前关闭")?;
-                assert!(!first.is_empty());
+                // 不延长输入来等预览，否则会人为缩短 EOF 到定稿的时间。
+                let stop = Instant::now();
                 drop(tx);
-                Ok(())
+                Ok(stop)
             };
-            let budget = std::time::Duration::from_millis(
-                audio.len().div_ceil(crate::audio::FRAME) as u64 * 20 + 12_000,
-            );
+            let budget = Duration::from_secs_f64(audio.len() as f64 / 16_000.0 + 12.0);
             let (text, fed) = tokio::time::timeout(budget, async { tokio::join!(recognize, feed) })
                 .await
                 .unwrap();
+            let done = Instant::now();
             let text = text.unwrap();
-            fed.unwrap();
-            eprintln!("{lang} {text}");
+            let stop = fed.unwrap();
+            let preview = *first.get().expect("未收到实时回调");
+            assert!(preview <= stop, "未能在 EOF 前收到实时回调");
+            let language = if lang.is_empty() { "default" } else { lang };
+            eprintln!(
+                "SAPI {language} paced preview_ms={} feed_ms={} eof_to_final_ms={} total_ms={}",
+                (preview - start).as_millis(),
+                (stop - start).as_millis(),
+                (done - stop).as_millis(),
+                (done - start).as_millis()
+            );
             assert!(
                 text.contains("天气") && text.contains("语音识别"),
-                "{lang}: {text:?}"
+                "{language} 未命中预期关键词"
             );
         }
     }

@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 性能分析"
+  short_description: "测量 OddlyVoice 听写延迟、长文本算法或资源开销，比较优化前后的结果及回归风险。"
+  default_prompt: "使用 $oddly-perf 为性能问题建立可重复基线，验证瓶颈并比较改动前后的数据。"

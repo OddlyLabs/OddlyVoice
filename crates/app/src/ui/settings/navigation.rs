@@ -38,16 +38,14 @@ pub(super) enum Page {
     Vocabulary,
     About,
     Help,
-    CandidateOverlay,
 }
 
 use Page::*;
 
-pub(super) const PLUGIN_PAGES: [(&str, Page); 4] = [
+pub(super) const PLUGIN_PAGES: [(&str, Page); 3] = [
     ("eng-installed", InstalledPlugins),
     ("eng-add", AddPlugins),
     ("eng-compare", Compare),
-    ("eng-overlay", CandidateOverlay),
 ];
 
 pub(super) const SETTINGS_GROUPS: [(&str, &[(&str, Page)]); 3] = [
@@ -89,14 +87,13 @@ impl Page {
             Vocabulary => ("file-text", "个人词库"),
             About => ("info-circle", "版本与更新"),
             Help => ("help-circle", "使用帮助"),
-            CandidateOverlay => ("window-maximize", "候选浮窗"),
         }
     }
 
     pub(super) fn space(self) -> Option<Space> {
         match self {
             Draft => Some(Space::Workbench),
-            InstalledPlugins | AddPlugins | Compare | CandidateOverlay => Some(Space::Engines),
+            InstalledPlugins | AddPlugins | Compare => Some(Space::Engines),
             History => Some(Space::History),
             General | Appearance | Intelligence | Vocabulary | Audio | Keys | About | Help => None,
         }
@@ -224,13 +221,13 @@ mod tests {
     fn plugin_space_opens_installed_and_remembers_its_subpage() {
         let mut nav = Navigation::default();
         assert_eq!(nav.space_page(Space::Engines), InstalledPlugins);
-        for page in [InstalledPlugins, AddPlugins, Compare, CandidateOverlay] {
+        for page in [InstalledPlugins, AddPlugins, Compare] {
             assert_eq!(page.space(), Some(Space::Engines));
             nav.visit(page);
             assert_eq!(nav.space_page(Space::Engines), page);
         }
         nav.visit(History);
-        assert_eq!(nav.space_page(Space::Engines), CandidateOverlay);
+        assert_eq!(nav.space_page(Space::Engines), Compare);
     }
 
     #[test]

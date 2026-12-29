@@ -178,9 +178,9 @@ impl PickDockEdge {
 #[serde(rename_all = "camelCase")]
 pub enum PickMode {
     /// 长按录音在鼠标旁弹出并定住，悬停到最优候选后松手自动上屏（点按仍保持底部声纹胶囊）
-    #[default]
     HoverRelease,
-    /// 录音期间以底部 40px 声纹胶囊显示不挡输入框，说完自动展开挑选
+    /// 录音时收起为声纹胶囊，需要手选时再展开。
+    #[default]
     Compact,
     /// 开始听写时直接展开候选面板，按键或点击挑选
     Expanded,
@@ -188,7 +188,7 @@ pub enum PickMode {
 
 impl PickMode {
     #[allow(dead_code)]
-    pub const ALL: [Self; 3] = [Self::HoverRelease, Self::Compact, Self::Expanded];
+    pub const ALL: [Self; 3] = [Self::Compact, Self::HoverRelease, Self::Expanded];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -203,9 +203,7 @@ impl PickMode {
             Self::HoverRelease => {
                 "长按录音时在鼠标旁定住展开，移到最优识别项后松手即自动上屏；点按模式仍保持底部胶囊不挡输入框。"
             }
-            Self::Compact => {
-                "录音期间以底部 40px 实时声纹胶囊显示不挡输入框，说完自动展开候选列表。"
-            }
+            Self::Compact => "录音时只显示声纹胶囊。说完后，需要手选时自动展开候选列表。",
             Self::Expanded => {
                 "开始听写立即在光标附近展开完整候选面板，支持数字键 1–9、方向键或点击选择。"
             }
@@ -328,7 +326,7 @@ impl Default for Settings {
             plugin_sources: Vec::new(),
             pick_panel_start: PickPanelStart::Remember,
             pick_panel_last_expanded: true,
-            pick_mode: PickMode::HoverRelease,
+            pick_mode: PickMode::default(),
             pick_dock_edge: PickDockEdge::Bottom,
             pick_click_outside_close: true,
             pick_compact_while_recording: true,
@@ -870,14 +868,15 @@ mod tests {
     }
 
     #[test]
-    fn pick_mode_defaults_to_hover_release_and_migrates_legacy_all_channel() {
+    fn pick_mode_defaults_to_compact_and_migrates_legacy_all_channel() {
         let legacy_json = r#"{"channel":"all","pickCompactWhileRecording":true}"#;
         let mut parsed: Settings =
             serde_json::from_str(legacy_json).expect("legacy settings parse");
         parsed.sanitize();
         assert_eq!(parsed.channel, MULTI_CHANNEL);
         assert!(parsed.is_multi());
-        assert_eq!(parsed.pick_mode, PickMode::HoverRelease);
+        assert_eq!(Settings::default().pick_mode, PickMode::Compact);
+        assert_eq!(parsed.pick_mode, PickMode::Compact);
 
         for mode in PickMode::ALL {
             let s = Settings {

@@ -1,6 +1,11 @@
 //! Optional checks for installed models. No microphone, online service or user settings.
 use oddly_core::{Engine, plugin::*};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 fn env(key: &str) -> String {
@@ -32,24 +37,55 @@ fn vosk() -> (InstalledPlugin, BTreeMap<String, String>) {
 async fn replay(engine: &PluginEngine, n: usize, label: &str, expected: &[&str]) {
     let mut wav = hound::WavReader::open(env("ODDLY_TEST_WAV")).unwrap();
     assert_eq!((wav.spec().sample_rate, wav.spec().channels), (16000, 1));
+    assert_eq!(wav.spec().bits_per_sample, 16);
     let pcm: Vec<i16> = wav.samples::<i16>().map(Result::unwrap).collect();
+    let paced = std::env::var("ODDLY_REPLAY_REALTIME").as_deref() == Ok("1");
+    let mode = if paced { "paced" } else { "fast" };
     for trial in 1..=n {
         let (tx, rx) = tokio::sync::mpsc::channel(oddly_core::AUDIO_QUEUE_FRAMES);
+        let first = Arc::new(OnceLock::new());
+        let preview = first.clone();
+        let recognize = engine.run(
+            rx,
+            Box::new(move |text| {
+                if !text.trim().is_empty() {
+                    preview.get_or_init(Instant::now);
+                }
+            }),
+        );
+        let start = Instant::now();
         let feed = async {
-            for frame in pcm.chunks(320) {
+            let mut samples = 0;
+            for frame in pcm.chunks(oddly_core::audio::FRAME) {
+                if paced {
+                    // 按累计采样数定位帧末，避免系统调度误差逐帧累积。
+                    samples += frame.len();
+                    let at = start + Duration::from_secs_f64(samples as f64 / 16_000.0);
+                    tokio::time::sleep_until(at.into()).await;
+                }
                 tx.send(frame.into()).await.unwrap();
             }
+            let stop = Instant::now();
             drop(tx);
+            stop
         };
-        let start = Instant::now();
-        let (_, result) = tokio::join!(feed, engine.run(rx, Box::new(|_| {})));
+        let (stop, result) = tokio::join!(feed, recognize);
+        let done = Instant::now();
         let text = result.unwrap().replace(' ', "");
+        let preview_ms = first
+            .get()
+            .map_or_else(|| "none".into(), |t| (*t - start).as_millis().to_string());
         println!(
-            "{label} replay {trial} {}ms, {} samples, {text}",
-            start.elapsed().as_millis(),
-            pcm.len()
+            "{label} {mode} {trial} samples={} preview_ms={preview_ms} feed_ms={} eof_to_final_ms={} total_ms={}",
+            pcm.len(),
+            (stop - start).as_millis(),
+            (done - stop).as_millis(),
+            (done - start).as_millis()
         );
-        assert!(expected.iter().all(|word| text.contains(word)), "{text}");
+        assert!(
+            expected.iter().all(|word| text.contains(word)),
+            "{label} missing expected keywords"
+        );
     }
 }
 
@@ -58,10 +94,15 @@ async fn replay(engine: &PluginEngine, n: usize, label: &str, expected: &[&str])
 async fn vosk_stdio_cold_warm_and_evicted() {
     let (plugin, config) = vosk();
     let engine = PluginEngine::new(plugin, config);
-    println!("{:?}", engine.test_connection().await.unwrap());
-    replay(&engine, 4, "Vosk Stdio", &["天气", "语音识别"]).await;
+    println!(
+        "Vosk Stdio probe_ms={}",
+        engine.test_connection().await.unwrap().ms
+    );
+    let expected = &["天气", "语音识别"];
+    replay(&engine, 1, "Vosk Stdio cold", expected).await;
+    replay(&engine, 3, "Vosk Stdio warm", expected).await;
     evict_plugin_runtime("vosk-sdk");
-    replay(&engine, 1, "Vosk Stdio restart", &["天气", "语音识别"]).await;
+    replay(&engine, 1, "Vosk Stdio restart", expected).await;
     evict_plugin_runtime("vosk-sdk");
 }
 
@@ -92,7 +133,10 @@ async fn wyoming_local_vosk_tcp() {
             port.trim().parse::<u16>().unwrap().to_string(),
         )]),
     );
-    println!("{:?}", e.test_connection().await.unwrap());
+    println!(
+        "Wyoming TCP probe_ms={}",
+        e.test_connection().await.unwrap().ms
+    );
     e.prewarm().await;
     replay(&e, 3, "Wyoming TCP", &["天气", "语音识别"]).await;
     server.kill().await.unwrap();

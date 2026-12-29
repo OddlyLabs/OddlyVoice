@@ -1,0 +1,4 @@
+interface:
+  display_name: "OddlyVoice · 功能开发"
+  short_description: "为 OddlyVoice 设计、实现和验证跨模块功能，适用于听写、设置、插件或 GPUI 行为变更。"
+  default_prompt: "使用 $oddly-develop 为当前需求实现最小可测试改动并验证用户可见行为。"
