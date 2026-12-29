@@ -161,6 +161,16 @@ try {
     $portableMb = [math]::Round($size / 1MB, 2)
     $releaseUrlBase = "$baseUrl/v$version"
     $mdLines = [System.Collections.Generic.List[string]]::new()
+    if ($version -eq '0.1.9') {
+        $mdLines.Add("## v0.1.9 更新说明")
+        $mdLines.Add("")
+        $mdLines.Add("- 改进麦克风采集与尾帧处理，避免连续录音时混入上一段音频。")
+        $mdLines.Add("- 修复组合键交叠、暂停监听或改绑后松键处理异常的问题。")
+        $mdLines.Add("- 改进 Windows 输入焦点与光标定位，支持通过 --export-licenses 导出许可声明。")
+        $mdLines.Add("")
+        $mdLines.Add("**从 v0.1.8 或更早版本升级**的用户请手动安装新版或替换便携版。v0.1.9 起更新清单使用新的签名密钥，旧版无法验证新签名。完成本次手动升级后，可继续使用应用内更新。")
+        $mdLines.Add("")
+    }
     $mdLines.Add("## Windows 下载选择（Windows 10 / 11 $archTag）")
     $mdLines.Add("")
     $mdLines.Add("| 版本类型 | 文件 | 大小 | 适用场景 |")

@@ -4,7 +4,9 @@
 
 ## 下载（Windows 10 / 11 x64）
 
-当前仓库仅提供源码。可按[构建说明](BUILDING.md)在本机编译。后续版本发布后，可在 [Releases](https://github.com/OddlyLabs/OddlyVoice/releases) 下载以下文件。
+从 [GitHub Releases](https://github.com/OddlyLabs/OddlyVoice/releases/latest) 下载适合你的版本，也可以按[构建说明](BUILDING.md)在本机编译。
+
+**从 v0.1.8 或更早版本升级**时，请先从发布页手动安装新版或替换便携版。自 v0.1.9 起更新清单采用新的签名密钥，旧版无法验证新签名。完成这次手动升级后，即可继续使用应用内更新。
 
 - **标准安装版（推荐）**：`OddlyVoice-<version>-win-x64-setup.exe`
   免管理员权限安装到当前用户目录，自动创建开始菜单快捷方式，可选桌面图标与开机静默自启，支持标准卸载与应用内自动更新。
