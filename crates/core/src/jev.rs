@@ -55,6 +55,8 @@ pub enum JevMode {
     Off,
     /// 在本机合并多路定稿，大分歧时保留原文供手选。
     Local,
+    /// 等全部渠道结束后，由用户选择的文字编辑插件从原文中择一。
+    Edit,
     /// 单端点 System One（TypeSafe Jev、Ollaya / Ollama / laya.cpp / sys1 / llama-server、OpenAI Decisions）
     Official,
     /// `alias|key|endpoint` 按行分隔的多节点故障转移池（YCE / 自建多端点）
@@ -109,6 +111,7 @@ fn default_min_confidence() -> f64 {
 #[serde(default, rename_all = "camelCase")]
 pub struct JevConfig {
     pub mode: JevMode,
+    pub editors: [String; 2],
     pub key: String,
     pub endpoint: String,
     pub model: String,
@@ -131,6 +134,7 @@ impl Default for JevConfig {
     fn default() -> Self {
         Self {
             mode: JevMode::Off,
+            editors: Default::default(),
             key: String::new(),
             endpoint: String::new(),
             model: String::new(),
@@ -210,6 +214,7 @@ impl JevConfig {
         match self.mode {
             JevMode::Off => false,
             JevMode::Local => true,
+            JevMode::Edit => !self.editors[0].is_empty(),
             JevMode::Official => {
                 !self.key.trim().is_empty() || is_loopback_endpoint(&self.endpoint)
             }
@@ -333,6 +338,9 @@ async fn pick_with_budget(
     candidates: &[String],
     budget: Duration,
 ) -> Result<JevPickResult> {
+    if cfg.mode == JevMode::Edit {
+        bail!("二次编辑需要指定文字优选插件");
+    }
     if cfg.mode == JevMode::Off {
         bail!("智能选择未开启");
     }
@@ -347,7 +355,7 @@ async fn pick_with_budget(
     }
 
     let mut entries = match cfg.mode {
-        JevMode::Off | JevMode::Local => unreachable!(),
+        JevMode::Off | JevMode::Local | JevMode::Edit => unreachable!(),
         JevMode::Official => {
             let key = cfg.key.trim().to_string();
             let ep = cfg.endpoint.trim().to_string();

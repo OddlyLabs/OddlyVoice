@@ -134,7 +134,7 @@ pub fn open_folder(path: &std::path::Path) {
 }
 pub fn pick_plugin_files() -> Vec<std::path::PathBuf> {
     let script = r#"
-        set picked to choose file with prompt "导入本地 OddlyVoice 插件（支持多选）" of type {"public.json", "json"} with multiple selections allowed
+        set picked to choose file with prompt "导入本地 OddlyVoice 插件（支持多选）" of type {"public.json", "json", "public.zip-archive", "zip"} with multiple selections allowed
         set out to ""
         repeat with f in picked
             set out to out & (POSIX path of f) & (character id 0)

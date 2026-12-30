@@ -168,7 +168,6 @@ impl QTheme {
         } else {
             State::Idle
         });
-        let hover = style(State::Hover);
         let pressed = style(State::Pressed);
         let scale = self.ui_scale();
         let off_x = f32::from(off_idle.thumb_x) * scale;
@@ -176,14 +175,13 @@ impl QTheme {
         let base_w = f32::from(off_idle.thumb_width) * scale;
         let attract_w = (f32::from(pressed.thumb_width) * scale).max(base_w);
         let target = if checked { 1.0_f32 } else { 0.0_f32 };
-        let spring = SpringAnimation::new(SpringConfig::new(620.0, 46.0, 1.0))
+        let spring = SpringAnimation::new(SpringConfig::new(900.0, 56.0, 1.0))
             .to(target)
-            .with_epsilon(0.002);
+            .with_epsilon(0.01);
         Switch::new(id)
             .checked(checked)
             .disabled(disabled)
             .accessibility_label(label)
-            .group("qdk-switch")
             .relative()
             .flex()
             .flex_shrink_0()
@@ -208,16 +206,7 @@ impl QTheme {
                     .bg(color(track.thumb))
                     .top(self.s(1.))
                     .h(self.s(f32::from(track.thumb_height)))
-                    .when(!disabled, |s| {
-                        s.group_hover("qdk-switch", |s| {
-                            s.left(self.s(f32::from(hover.thumb_x)))
-                                .w(self.s(f32::from(hover.thumb_width)))
-                        })
-                        .group_active("qdk-switch", |s| {
-                            s.left(self.s(f32::from(pressed.thumb_x)))
-                                .w(self.s(f32::from(pressed.thumb_width)))
-                        })
-                    })
+                    // Hover and press styles must not override the animated position.
                     .with_spring("qdk-switch-thumb-spring", spring, move |el, p| {
                         let t = p.clamp(0.0, 1.0);
                         // Qoder switch thumb attraction stretch: elongates subtly mid-flight,

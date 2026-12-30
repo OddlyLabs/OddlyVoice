@@ -1,18 +1,26 @@
 //! Run the real GPUI renderer in an isolated hidden window, without global input or capture.
 use crate::settings::{Settings, ThemeFamily};
-use crate::ui::{self, AppHub, hud, pick, settings::SettingsView};
+use crate::ui::{
+    self, AppHub, hud, pick,
+    settings::{ABOUT_SCROLL_ID, INSTALLED_SCROLL_ID, SettingsView},
+};
+use crate::updater::{self, UpdateState};
 use crate::{assets, controller::UiEvent};
 use crate::{init, overlay, settings_options};
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Entity, Window, point, prelude::*, px, size,
-    test::TestWindowExt,
+    AnyWindowHandle, App, AsyncApp, Entity, ExternalPaths, FileDropEvent, PlatformInput, Window,
+    point, prelude::*, px, size, test::TestWindowExt,
 };
 use oddly_core::plugin::builtin_plugins;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::mpsc,
+};
 
 pub fn run() {
     let data_dir = std::env::current_dir()
@@ -260,13 +268,7 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
         h.snapshot_settings.vocabulary.terms.is_empty()
     }));
     window.click("settings-about", cx)?;
-    window.save("about", cx)?;
-    window.check(cx, |w| {
-        anyhow::ensure!(
-            w.try_find("about-open-repo").is_some() && w.try_find("check-update").is_some()
-        );
-        Ok(())
-    })?;
+    check_update_layout(handle, &window, &hub, cx).await?;
     anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.timing.enabled()));
     window.click("timing-toggle", cx)?;
     anyhow::ensure!(cx.read_entity(&hub, |h, _| h.timing.enabled()));
@@ -277,38 +279,43 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
             }
         })
     });
-    window.save("timing", cx)?;
     anyhow::ensure!(cx.read_entity(&hub, |h, _| {
         h.timing
             .groups()
             .next()
             .is_some_and(|(_, samples)| samples.len() == crate::timing::LIMIT)
     }));
-    window.check(cx, |w| {
-        let card = w
-            .find(("timing-result", crate::timing::Route::Paste as usize))
-            .bounds();
-        anyhow::ensure!(
-            card.origin.y + card.size.height <= w.viewport_size().height,
-            "听写统计在常规窗口中未完整显示"
-        );
-        Ok(())
-    })?;
-    resize(handle, 720., 540., cx).await?;
-    window.save("timing-compact", cx)?;
-    window.check(cx, |w| {
-        let card = w
-            .find(("timing-result", crate::timing::Route::Paste as usize))
-            .bounds();
-        anyhow::ensure!(card.origin.x + card.size.width <= w.viewport_size().width);
-        Ok(())
-    })?;
+    for (width, height, name) in [(1240., 780., "timing"), (720., 540., "timing-compact")] {
+        resize(handle, width, height, cx).await?;
+        window.update(cx, |w, cx| {
+            settle(w, cx);
+            w.scroll(
+                ABOUT_SCROLL_ID,
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+                cx,
+            );
+            Ok(())
+        })?;
+        window.check(cx, |w| {
+            let panel = w.find(ABOUT_SCROLL_ID).bounds();
+            let card = w.find(("timing-result", crate::timing::Route::Paste as usize));
+            let bounds = card.bounds();
+            anyhow::ensure!(card.visible() && bounds.top() >= panel.top());
+            anyhow::ensure!(bounds.bottom() <= panel.bottom() && bounds.right() <= panel.right());
+            Ok(())
+        })?;
+        window.save(name, cx)?;
+    }
     resize(handle, 1240., 780., cx).await?;
     window.click("timing-clear", cx)?;
     anyhow::ensure!(cx.read_entity(&hub, |h, _| h.timing.enabled()
         && h.timing.groups().next().is_none()));
     window.click("timing-toggle", cx)?;
     anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.timing.enabled()));
+    window.click("app-menu", cx)?;
+    window.save("app-menu", cx)?;
+    window.choose_menu_item("关于 OddlyVoice", cx)?;
+    window.click("close-about", cx)?;
     window.click("settings-about-dialog", cx)?;
     window.save("about-dialog", cx)?;
     window.click("close-about", cx)?;
@@ -345,9 +352,82 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
             && s.jev.mode == oddly_core::jev::JevMode::Local
     }));
     window.save("intelligence-local", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("自动上屏").visible() && w.try_find("llm-url").is_none());
+        Ok(())
+    })?;
+    cx.update(|cx| cx.set_reduce_motion(false));
+    for enabled in [false, true] {
+        window.click("自动上屏", cx)?;
+        anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.auto_insert() == enabled));
+    }
+    cx.update(|cx| cx.set_reduce_motion(true));
     window.click("jev-mode", cx)?;
-    window.choose_menu_item("关闭", cx)?;
+    window.choose_menu_item("LLM 融合定稿", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("llm-url").is_some() && w.try_find("jev-wait-ms").is_none());
+        Ok(())
+    })?;
+    window.save("intelligence-fusion", cx)?;
+    capture_llm_models(&window, &hub, cx).await?;
+    window.click("jev-mode", cx)?;
+    window.choose_menu_item("二次编辑优选", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.try_find("editor-primary").is_some());
+        anyhow::ensure!(w.try_find("jev-threshold").is_none());
+        Ok(())
+    })?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.jev.mode
+        == oddly_core::jev::JevMode::Edit
+        && !h.snapshot_settings.jev.is_active()));
+    window.save("intelligence-edit", cx)?;
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            for i in 1..=2 {
+                let mut p = builtin_plugins().remove(0);
+                p.manifest.id = format!("test-editor-{i}");
+                p.manifest.short_name = format!("本机优选 {i}");
+                p.manifest.permissions.domains = vec!["127.0.0.1".into()];
+                p.manifest.text_selection = Some(oddly_core::plugin::TextSelection {
+                    url: format!("http://127.0.0.1:1143{i}/v1/chat/completions"),
+                    model: "preview".into(),
+                    api_key: String::new(),
+                });
+                h.plugins.push(p);
+            }
+            cx.emit(ui::HubChanged::Plugins);
+        })
+    });
+    window.click("editor-primary", cx)?;
+    window.choose_menu_item("本机优选 1", cx)?;
+    window.click("editor-second", cx)?;
+    window.choose_menu_item("本机优选 2", cx)?;
+    anyhow::ensure!(cx.read_entity(&hub, |h, _| {
+        h.snapshot_settings
+            .text_editors(&h.plugins)
+            .is_ok_and(|e| e.len() == 2)
+    }));
+    window.save("intelligence-edit-dual", cx)?;
+    window.click("editor-primary", cx)?;
+    window.choose_menu_item("手动复制", cx)?;
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.plugins
+                .retain(|p| !p.manifest.id.starts_with("test-editor-"));
+            cx.emit(ui::HubChanged::Plugins);
+        })
+    });
+    window.click("jev-mode", cx)?;
+    window.choose_menu_item("手动选择", cx)?;
     anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.snapshot_settings.jev.is_active()));
+    window.click("自动上屏", cx)?;
+    anyhow::ensure!(
+        cx.read_entity(&hub, |h, _| h.snapshot_settings.auto_insert()
+            && h.snapshot_settings.jev.mode == oddly_core::jev::JevMode::Local
+            && !h.snapshot_settings.llm.enabled)
+    );
+    window.click("jev-mode", cx)?;
+    window.choose_menu_item("手动选择", cx)?;
     for (id, name) in [("settings-audio", "audio"), ("settings-keys", "shortcuts")] {
         window.click(id, cx)?;
         window.save(name, cx)?;
@@ -483,6 +563,80 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     capture_overlays(cx).await
 }
 
+async fn check_update_layout(
+    handle: AnyWindowHandle,
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let set_state = |cx: &mut AsyncApp, state| {
+        cx.update(|cx| {
+            hub.update(cx, |h, cx| {
+                h.apply_ui_event(UiEvent::UpdateStatus(state), cx)
+            })
+        });
+    };
+    window.save("about", cx)?;
+    window.check(cx, |w| {
+        let check = w.find("check-update");
+        let auto = w.find("自动检查更新");
+        let repo = w.find("about-open-repo");
+        let diagnostics = w.find("open-diagnostics");
+        anyhow::ensure!(check.visible(), "进入页面后应直接显示检查更新");
+        anyhow::ensure!(check.bounds().bottom() < auto.bounds().top());
+        anyhow::ensure!(auto.bounds().bottom() < repo.bounds().top());
+        anyhow::ensure!(repo.bounds().bottom() < diagnostics.bounds().top());
+        Ok(())
+    })?;
+
+    resize(handle, 720., 540., cx).await?;
+    window.save("about-compact", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("check-update").visible(), "窄窗口应直接显示检查更新");
+        Ok(())
+    })?;
+
+    set_state(cx, UpdateState::Checking);
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("check-update").disabled() == Some(true));
+        Ok(())
+    })?;
+    set_state(cx, UpdateState::Error("无法连接到更新服务器".into()));
+    window.check(cx, |w| {
+        let retry = w.find("check-update");
+        anyhow::ensure!(retry.visible() && retry.disabled() != Some(true));
+        Ok(())
+    })?;
+
+    let info = updater::parse_release_payload(
+        r#"{"version":"99.0.0","url":"https://example.com/OddlyVoice-99.0.0-win-x64.exe","size":41943040}"#,
+    )?;
+    set_state(cx, UpdateState::Available(info.clone()));
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("download-update").visible());
+        Ok(())
+    })?;
+    set_state(
+        cx,
+        UpdateState::Downloading {
+            info: info.clone(),
+            progress: 0.42,
+            downloaded: 17_616_076,
+            total: info.size,
+        },
+    );
+    window.check(cx, |w| {
+        let progress = w.find("update-progress");
+        anyhow::ensure!(progress.visible(), "窄窗口应直接显示下载进度");
+        anyhow::ensure!(progress.bounds().right() <= w.viewport_size().width);
+        Ok(())
+    })?;
+    resize(handle, 1240., 780., cx).await?;
+    window.save("update-downloading", cx)?;
+    set_state(cx, UpdateState::Idle);
+    Ok(())
+}
+
 struct PreviewWindow(AnyWindowHandle);
 
 impl PreviewWindow {
@@ -563,6 +717,111 @@ fn settle(w: &mut Window, cx: &mut App) {
         w.simulate_next_frame(cx);
         w.render_frame(cx);
     }
+}
+
+async fn capture_llm_models(
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    window.click("llm-fetch-models", cx)?;
+    wait_for_model_control(window, "llm-model-list-error", cx).await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await? == 0 || line.trim().is_empty() {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        anyhow::ensure!(headers.starts_with("GET /v1/models HTTP/1.1"));
+        anyhow::ensure!(
+            headers
+                .lines()
+                .any(|line| line == "authorization: Bearer fixture-key")
+        );
+        let body = r#"{"data":[{"id":"fixture-small"},{"id":"fixture-large"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        stream.get_mut().write_all(response.as_bytes()).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    window.update(cx, |w, cx| {
+        w.click("llm-url", cx);
+        w.input(&url, cx);
+        w.click("llm-key", cx);
+        w.input("fixture-key", cx);
+        Ok(())
+    })?;
+    window.click("llm-fetch-models", cx)?;
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .map_err(|_| anyhow::anyhow!("模拟服务未收到模型列表请求"))???;
+    wait_for_model_control(window, "llm-model-picker", cx).await?;
+    window.click("llm-model-picker", cx)?;
+    window.save("intelligence-models", cx)?;
+    window.update(cx, |w, cx| {
+        w.input("small", cx);
+        Ok(())
+    })?;
+    window.update(cx, |w, cx| {
+        use gpui_kit::test::TestQueryExt as _;
+        settle(w, cx);
+        anyhow::ensure!(
+            w.try_find_by_label("fixture-large").is_none(),
+            "搜索应隐藏名称不匹配的模型"
+        );
+        let item = w.find_by_label("fixture-small");
+        w.click(item.path().last().unwrap().clone(), cx);
+        Ok(())
+    })?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("llm-model").value() == Some("fixture-small"),
+            "应回填所选模型名称"
+        );
+        Ok(())
+    })?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| h.snapshot_settings.llm.model.is_empty()));
+    window.update(cx, |w, cx| {
+        w.click("llm-key", cx);
+        w.input("-changed", cx);
+        Ok(())
+    })?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.try_find("llm-model-picker").is_none(),
+            "更换密钥后应清除旧列表"
+        );
+        Ok(())
+    })?;
+    window.click("save-llm", cx)?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| h.snapshot_settings.llm.model == "fixture-small"));
+    Ok(())
+}
+
+async fn wait_for_model_control(
+    window: &PreviewWindow,
+    id: &'static str,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        if window.check(cx, |w| Ok(w.try_find(id).is_some()))? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    anyhow::bail!("等待模型列表控件 {id} 超时")
 }
 
 async fn apply_next_plugin_event(
@@ -728,11 +987,140 @@ async fn capture_plugin_import(
     anyhow::ensure!(cx.read_entity(hub, |h, _| {
         h.plugins.iter().any(|p| p.manifest.id == "demo-http-asr")
     }));
-    window.click("plugin-del-demo-http-asr", cx)?;
-    window.click("uninstall-confirm", cx)?;
+    capture_plugin_batch(window, hub, events, cx).await
+}
+
+async fn capture_plugin_batch(
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    events: &mut mpsc::UnboundedReceiver<UiEvent>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    use oddly_core::plugin::{load_all_plugins, plugins_dir};
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let data_dir = oddly_core::util::data_dir();
+    let archive_path = data_dir.join("batch-plugins.zip");
+    let mut network: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join("test.ovp.json"))?)?;
+    network["id"] = "batch-network".into();
+    network["name"] = "批量安装测试（网络）".into();
+    let local = serde_json::json!({
+        "ovpp": 1,
+        "id": "batch-local",
+        "name": "批量安装测试（本地）",
+        "version": "1.0.0",
+        "iconSvg": network["iconSvg"],
+        "permissions": { "localExec": true },
+        "transport": { "protocol": "wyoming-stdio", "command": "fixture-not-executed" }
+    });
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(&archive_path)?);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, manifest) in [
+        ("plugins/batch-local.ovp.json", local),
+        ("plugins/batch-network.ovp.json", network),
+    ] {
+        archive.start_file(name, options)?;
+        archive.write_all(&serde_json::to_vec(&manifest)?)?;
+    }
+    archive.finish()?;
+    let ids = ["batch-local", "batch-network"];
+    let exists_on_disk = |id: &str| plugins_dir().join(format!("{id}.ovp.json")).exists();
+
+    for cancel in [true, false] {
+        window.click("eng-installed", cx)?;
+        window.update(cx, |w, cx| {
+            settle(w, cx);
+            let panel = w.find(INSTALLED_SCROLL_ID);
+            anyhow::ensure!(panel.visible());
+            let position = panel.bounds().center();
+            w.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths([archive_path.clone()].into_iter().collect()),
+                }),
+                cx,
+            );
+            settle(w, cx);
+            w.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Submit { position }),
+                cx,
+            );
+            Ok(())
+        })?;
+        apply_next_plugin_event(hub, events, cx, "拖入含多个插件的 ZIP", |e| {
+            if let UiEvent::LocalBatchImportFinished(result) = e {
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+            }
+            matches!(e, UiEvent::LocalBatchImportFinished(_))
+        })
+        .await?;
+        window.expect_selected("eng-add", cx)?;
+        anyhow::ensure!(cx.read_entity(hub, |h, _| h.pending_import_count() == 2));
+        anyhow::ensure!(!ids.into_iter().any(exists_on_disk), "确认前不应安装插件");
+        window.check(cx, |w| {
+            anyhow::ensure!(w.find("confirm-import-batch").visible());
+            Ok(())
+        })?;
+        if cancel {
+            window.click("cancel-import-batch", cx)?;
+            anyhow::ensure!(cx.read_entity(hub, |h, _| h.pending_import_count() == 0));
+            anyhow::ensure!(!ids.into_iter().any(exists_on_disk), "取消后不应安装插件");
+        } else {
+            window.save("import-batch-review-compact", cx)?;
+            window.click("confirm-import-batch", cx)?;
+        }
+    }
+    apply_next_plugin_event(hub, events, cx, "批量安装", |e| {
+        matches!(e, UiEvent::PluginBatchInstallFinished { .. })
+    })
+    .await?;
+    anyhow::ensure!(cx.read_entity(hub, |h, _| h.pending_import_count() == 0));
+    let plugins = load_all_plugins();
+    for (id, approval) in [("batch-local", true), ("batch-network", false)] {
+        anyhow::ensure!(exists_on_disk(id));
+        anyhow::ensure!(
+            plugins
+                .iter()
+                .any(|p| p.manifest.id == id && p.approved_local_exec == approval)
+        );
+    }
+
+    window.click("import-follow-up", cx)?;
+    window.update(cx, |w, cx| {
+        settle(w, cx);
+        w.scroll(
+            INSTALLED_SCROLL_ID,
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-1500.))),
+            cx,
+        );
+        Ok(())
+    })?;
+    for id in ["demo-http-asr", "batch-local", "batch-network"] {
+        window.click(format!("plugin-select-{id}"), cx)?;
+    }
+    window.click("uninstall-selected", cx)?;
+    window.check(cx, |w| {
+        anyhow::ensure!(
+            w.find("uninstall-batch-confirm").visible(),
+            "批量卸载确认应显示"
+        );
+        Ok(())
+    })?;
+    window.save("uninstall-batch-review", cx)?;
+    window.click("uninstall-batch-confirm", cx)?;
+    anyhow::ensure!(
+        !["demo-http-asr", "batch-local", "batch-network"]
+            .into_iter()
+            .any(exists_on_disk)
+    );
     anyhow::ensure!(cx.read_entity(hub, |h, _| {
-        !h.plugins.iter().any(|p| p.manifest.id == "demo-http-asr")
+        h.plugins.iter().all(|p| p.builtin)
             && h.snapshot_settings.channel == "system-speech"
+            && h.snapshot_settings
+                .provider_config("demo-http-asr")
+                .is_empty()
     }));
     Ok(())
 }
@@ -888,9 +1276,26 @@ async fn capture_overlays(cx: &mut AsyncApp) -> anyhow::Result<()> {
         .await;
     pick_win.update(cx, |_, w, cx| save_transparent("pick-light", w, cx))??;
 
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.snapshot_settings.jev.mode = oddly_core::jev::JevMode::Edit;
+            h.pick.finalized = None;
+            h.pick.sel_final = false;
+            cx.notify();
+        })
+    });
+    let (ew, eh) = cx.read_entity(&hub, |h, _| pick::PickView::estimate_logical_size(&h.pick));
+    resize(pick_win, ew, eh, cx).await?;
+    pick_win.update(cx, |_, w, cx| {
+        save_transparent("pick-edit", w, cx)?;
+        anyhow::ensure!(w.find("pick-copy-candidates").visible());
+        Ok::<_, anyhow::Error>(())
+    })??;
+
     // 录音态候选浮窗
     cx.update(|cx| {
         hub.update(cx, |h, cx| {
+            h.snapshot_settings.jev.mode = oddly_core::jev::JevMode::Off;
             h.pick.recording = true;
             h.pick.hover_release = false;
             h.pick.hovered = None;

@@ -12,6 +12,8 @@ use crate::ui::waveform::{
 use crate::ui::{
     AppHub, HubChanged, login_required_badge, raw_hwnd, render_provider_icon, truncate_tail,
 };
+#[cfg(feature = "screenshots")]
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -40,6 +42,7 @@ pub const CHIP_REC_W: f32 = 432.0;
 pub const CHIP_H: f32 = 80.0;
 
 pub struct PickView {
+    copied_candidates: bool,
     hub: Entity<AppHub>,
     hwnd: Option<isize>,
     visible: bool,
@@ -406,7 +409,7 @@ impl RenderContext {
                     "success",
                     "sparkles-filled",
                     12.5,
-                    "LLM 定稿完成",
+                    "定稿完成，回车确认",
                 ),
                 FinalizedState::Skipped => success("候选一致 · 已省去 LLM"),
                 FinalizedState::Failed => failure("定稿失败，请手选"),
@@ -420,7 +423,7 @@ impl RenderContext {
                 "warning",
                 "sparkles",
                 13.0,
-                "分歧较大，已标推荐",
+                "结果有分歧，待确认",
             ),
             JevStatus::Failed => failure("优选失败，请手选"),
             JevStatus::Idle if waiting > 0 => progress("pick-hd-wait", "识别中"),
@@ -472,6 +475,7 @@ impl PickView {
             hub,
             hwnd,
             visible: !managed_overlay,
+            copied_candidates: false,
             managed_overlay,
             last_geom: (0, 0, 0, 0),
             last_expanded: true,
@@ -1699,6 +1703,9 @@ impl Render for PickView {
 
         let ui = cx.qoder();
         let model = &hub.pick;
+        if model.recording || !model.visible {
+            self.copied_candidates = false;
+        }
         let dock_edge = hub.snapshot_settings.pick_dock_edge;
         let fold_icon = match dock_edge {
             PickDockEdge::Top => "chevron-up",
@@ -1877,6 +1884,44 @@ impl Render for PickView {
             });
         }
 
+        if !any_busy
+            && done_count >= 2
+            && hub.snapshot_settings.jev.mode == oddly_core::jev::JevMode::Edit
+        {
+            let copy = div()
+                .id("pick-copy-candidates")
+                .cursor_pointer()
+                .rounded(ui.s(6.))
+                .px(ui.s(7.))
+                .py(ui.s(4.))
+                .text_size(ui.fs(12.))
+                .text_color(primary)
+                .hover(|d| d.bg(ui.role("primary-bg")))
+                .tooltip(|w, cx| {
+                    Tooltip::new("复制全部有效原句和优选指令，粘贴到输入法中编辑").build(w, cx)
+                })
+                .child(if self.copied_candidates {
+                    "已复制"
+                } else {
+                    "复制候选"
+                })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    let model = &view.hub.read(cx).pick;
+                    let prompt = oddly_core::plugin::selection::manual_prompt(
+                        model
+                            .rows
+                            .iter()
+                            .filter(|r| r.state == RowState::Final && !r.text.trim().is_empty())
+                            .map(|r| r.text.as_str()),
+                    );
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(prompt));
+                    view.copied_candidates = true;
+                    cx.notify();
+                }));
+            #[cfg(feature = "screenshots")]
+            let copy = copy.test_support();
+            hd = hd.child(copy);
+        }
         card = card.child(rc.header_actions(hd, false));
 
         // === 可滚动中间主体（含顶部 LLM 最终定稿卡 + 全部候选渠道行），保证底栏永不裁切 ===

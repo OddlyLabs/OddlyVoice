@@ -2474,9 +2474,7 @@ impl Controller {
 
                 // 说完自动展开候选面板（除非已开启 LLM 自动上屏或 Jev 自动优选）
                 self.maybe_schedule_jev_wait();
-                let auto_silent = (self.settings().llm.is_configured()
-                    && self.settings().llm.auto_insert)
-                    || self.settings().jev.is_active();
+                let auto_silent = self.settings().auto_insert();
                 let mut need_sync = false;
                 if let Session::Pick(pick) = &mut self.session
                     && !pick.expanded
@@ -3388,6 +3386,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editor_waits_for_all_channels_and_falls_back_to_manual_on_missing_service() {
+        let mut settings = Settings::default();
+        settings.jev.mode = JevMode::Edit;
+        settings.jev.editors[0] = "removed".into();
+        let (mut ctl, mut ui) = make_test_controller(settings);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ctl.tx = tx;
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, "下午三点开会"),
+                make_row("b", RowState::Error, "识别失败"),
+                make_row("c", RowState::Final, "下午三点开会"),
+                make_row("d", RowState::Wait, ""),
+            ],
+            false,
+        );
+        ctl.maybe_schedule_jev_wait();
+        ctl.maybe_trigger_post_process(true);
+        assert!(
+            matches!(&ctl.session, Session::Pick(p) if !p.jev_started && !p.jev_wait_scheduled)
+        );
+        ctl.done("d", 0, Ok("下午四点开会".into()));
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&msg, Msg::JevDone { res: Err(_), cand_rows, .. } if cand_rows == &[0, 2, 3])
+        );
+        ctl.handle(msg);
+        assert!(
+            matches!(&ctl.session, Session::Pick(p) if p.jev_status == JevStatus::Failed && p.expanded && p.sel != 1)
+        );
+        while let Ok(event) = ui.try_recv() {
+            assert!(!matches!(event, UiEvent::DraftText { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_delivers_the_selected_original_once_across_a_failed_channel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut plugin = builtin_plugins().remove(0);
+        plugin.manifest.permissions.domains = vec!["127.0.0.1".into()];
+        plugin.manifest.text_selection = Some(oddly_core::plugin::TextSelection {
+            url: format!("http://{}/edit", listener.local_addr().unwrap()),
+            model: "test".into(),
+            api_key: String::new(),
+        });
+        let mut settings = Settings::default();
+        settings.jev.mode = JevMode::Edit;
+        settings.jev.editors[0] = plugin.manifest.editor_id().unwrap();
+        let (mut ctl, mut ui) = make_test_controller(settings);
+        ctl.plugins = vec![plugin];
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ctl.tx = tx;
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, "下午三点开灰"),
+                make_row("b", RowState::Error, "识别失败"),
+                make_row("c", RowState::Final, "下午三点开会"),
+            ],
+            false,
+        );
+        ctl.maybe_trigger_post_process(true);
+        ctl.maybe_trigger_post_process(true);
+        let event = tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let mut used = 0;
+            loop {
+                let n = conn.read(&mut buffer[used..]).await.unwrap();
+                assert!(n > 0);
+                used += n;
+                if let Some(body) = String::from_utf8_lossy(&buffer[..used])
+                    .split_once("\r\n\r\n")
+                    .map(|(_, s)| s)
+                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
+                {
+                    assert_eq!(
+                        json["messages"][1]["content"],
+                        r#"["下午三点开灰","下午三点开会"]"#
+                    );
+                    break;
+                }
+            }
+            let response = r#"{"choices":[{"message":{"content":"2"}}]}"#;
+            conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            rx.recv().await.unwrap()
+        })
+        .await
+        .unwrap();
+        ctl.handle(event);
+        let mut texts = Vec::new();
+        while let Ok(event) = ui.try_recv() {
+            if let UiEvent::DraftText { text, .. } = event {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, ["下午三点开会"]);
+        assert_eq!(ctl.settings().last_pick.as_deref(), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn editor_skips_identical_results_and_leaves_manual_mode_untouched() {
+        for automatic in [false, true] {
+            let mut settings = Settings::default();
+            settings.jev.mode = JevMode::Edit;
+            if automatic {
+                settings.jev.editors[0] = "unused".into();
+            }
+            let (mut ctl, mut ui) = make_test_controller(settings);
+            seed_pick_session(
+                &mut ctl,
+                vec![
+                    make_row("a", RowState::Final, "一致"),
+                    make_row("b", RowState::Final, "一致"),
+                ],
+                false,
+            );
+            ctl.maybe_trigger_post_process(true);
+            let mut texts = Vec::new();
+            while let Ok(event) = ui.try_recv() {
+                if let UiEvent::DraftText { text, .. } = event {
+                    texts.push(text);
+                }
+            }
+            if automatic {
+                assert_eq!(texts, ["一致"]);
+            } else {
+                assert!(texts.is_empty());
+                assert!(matches!(&ctl.session, Session::Pick(p) if !p.jev_started));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn manual_lock_ignores_in_flight_jev_result() {
         let mut s = Settings::default();
         s.jev.mode = JevMode::Official;
@@ -3636,6 +3781,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_close_transcripts_respect_auto_insert_and_late_votes() {
+        let expected = "慢渠道等待上限，默认2.5秒，有点太久了吧。";
+        let late = "慢渠道等待上线，默认2.5秒，有点太久了吧。";
+        for (auto, manual) in [(true, false), (false, false), (true, true)] {
+            let mut s = Settings::default();
+            s.llm.enabled = true; // Legacy toggle with no credentials.
+            s.set_auto_insert(true);
+            assert_eq!(s.jev.mode, JevMode::Local);
+            assert!(!s.llm.enabled);
+            s.set_auto_insert(auto);
+            let (mut ctl, mut ui) = make_test_controller(s);
+            seed_pick_session(
+                &mut ctl,
+                vec![
+                    make_row("a", RowState::Wait, ""),
+                    make_row(
+                        "b",
+                        RowState::Final,
+                        "慢渠道等待上限默认2.5秒，有点太久了吧",
+                    ),
+                    make_row("c", RowState::Final, "慢渠道等待上线默认2.5秒有点太久了吧"),
+                    make_row("d", RowState::Final, expected),
+                    make_row(
+                        "e",
+                        RowState::Final,
+                        "慢渠道等待上线，默认 2.5 秒，有点太久了吧？",
+                    ),
+                ],
+                false,
+            );
+            ctl.maybe_trigger_post_process(true);
+            assert!(matches!(&ctl.session, Session::Pick(p) if p.expanded));
+            if manual {
+                ctl.pick_key(pf::Special::Digit(3));
+            }
+            ctl.done("a", 0, Ok(late.into()));
+            if manual || !auto {
+                assert!(
+                    matches!(&ctl.session, Session::Pick(p) if p.expanded && p.sel == if manual {2} else {3})
+                );
+                assert!(
+                    !std::iter::from_fn(|| ui.try_recv().ok())
+                        .any(|ev| matches!(ev, UiEvent::DraftText { .. }))
+                );
+                ctl.pick_key(pf::Special::Enter);
+            }
+            assert!(ctl.session.is_idle());
+            let sent: Vec<_> = std::iter::from_fn(|| ui.try_recv().ok())
+                .filter_map(|ev| match ev {
+                    UiEvent::DraftText { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                sent,
+                [if manual {
+                    "慢渠道等待上线默认2.5秒有点太久了吧"
+                } else {
+                    expected
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_fusion_waits_for_enter_when_auto_insert_is_off() {
+        let mut s = Settings::default();
+        s.jev.mode = JevMode::Local;
+        s.set_auto_insert(false);
+        let (mut ctl, mut ui) = make_test_controller(s);
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row(
+                    "a",
+                    RowState::Final,
+                    "请帮我用 Codex 修改一下给他布上面的语音项目。",
+                ),
+                make_row(
+                    "b",
+                    RowState::Final,
+                    "请帮我用扣带克斯修改一下 GitHub 上面的语音项目。",
+                ),
+                make_row(
+                    "c",
+                    RowState::Final,
+                    "请帮我用 Codex 修改一下 GitHub 上面的语音项木。",
+                ),
+            ],
+            false,
+        );
+        ctl.maybe_trigger_post_process(true);
+        assert!(matches!(&ctl.session, Session::Pick(p) if p.expanded && p.sel_final));
+        assert!(
+            !std::iter::from_fn(|| ui.try_recv().ok())
+                .any(|ev| matches!(ev, UiEvent::DraftText { .. }))
+        );
+        ctl.pick_key(pf::Special::Enter);
+        assert!(std::iter::from_fn(|| ui.try_recv().ok()).any(|ev| matches!(ev, UiEvent::DraftText { text, .. } if text == "请帮我用 Codex 修改一下 GitHub 上面的语音项目。")));
+    }
+
+    #[tokio::test]
     async fn local_finalize_merges_complementary_results_once_after_release() {
         let mut s = Settings::default();
         s.jev.mode = JevMode::Local;
@@ -3713,6 +3960,61 @@ mod tests {
             !std::iter::from_fn(|| ui.try_recv().ok())
                 .any(|event| matches!(event, UiEvent::DraftText { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn local_question_agreement_keeps_punctuation_and_respects_quorum() {
+        let question = "测试现在本地处理效果怎么样？";
+        let bare = "测试现在本地处理效果怎么样";
+        let nas = "测试一下 NAS 本地处理效果怎么样？";
+        let mut s = Settings::default();
+        s.jev.mode = JevMode::Local;
+        assert!(s.vocabulary.add("NAS".into()));
+        let (mut ctl, mut ui) = make_test_controller(s.clone());
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, question),
+                make_row("b", RowState::Final, question),
+                make_row("c", RowState::Final, bare),
+                make_row("d", RowState::Final, "Sorcerers在ness本地处理效果"),
+                make_row("e", RowState::Final, "梁"),
+                make_row("f", RowState::Error, "测试连接失败"),
+                make_row("g", RowState::Error, "识别超时"),
+                make_row("h", RowState::Final, nas),
+            ],
+            false,
+        );
+        ctl.maybe_trigger_post_process(false);
+        assert!(matches!(&ctl.session, Session::Pick(p)
+            if p.rows[p.sel].text == question && p.expanded && p.jev_status == JevStatus::LowConfidence));
+        assert!(
+            !std::iter::from_fn(|| ui.try_recv().ok())
+                .any(|event| matches!(event, UiEvent::DraftText { .. }))
+        );
+
+        let (mut ctl, mut ui) = make_test_controller(s);
+        seed_pick_session(
+            &mut ctl,
+            vec![
+                make_row("a", RowState::Final, question),
+                make_row("b", RowState::Final, question),
+                make_row("c", RowState::Final, bare),
+                make_row("d", RowState::Wait, ""),
+                make_row("e", RowState::Wait, ""),
+            ],
+            false,
+        );
+        ctl.maybe_trigger_post_process(false);
+        assert!(ctl.session.is_idle());
+        ctl.done("d", 0, Ok(nas.into()));
+        let delivered: Vec<_> = std::iter::from_fn(|| ui.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::DraftText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, [question]);
     }
 
     #[tokio::test]

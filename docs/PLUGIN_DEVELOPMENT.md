@@ -119,6 +119,26 @@ OddlyVoice/
 | `permissions` | `object` | 是 | 权限声明对象（见 2.2）。 |
 | `configSchema` | `ConfigField[]` | 否 | 用户可配置的表单项数组（见 2.3）。在「已安装插件」中打开该插件的配置，即可查看这些表单项。Windows 使用 DPAPI 加密保存 `type: "secret"` 字段。 |
 | `transport` | `object` | 是 | 传输协议配置对象（见第 4 节）。 |
+| `textSelection` | `object` | 否 | 可单独选择的文字优选服务，见下文。 |
+
+#### 二次编辑优选
+
+在清单顶层添加以下可选对象。完整示例见 [local-selection.ovp.json](../examples/asr/local-selection.ovp.json)。原有 `transport` 继续负责语音识别。用户必须在「智能定稿 → 二次编辑优选」中主动选中该插件，录音渠道的勾选不代表同意转发其他渠道的文字。修改插件 ID 或服务地址后需重新选择。
+
+```json
+{
+  "textSelection": {
+    "url": "https://editor.example.org/v1/chat/completions",
+    "model": "{{config.editorModel}}",
+    "apiKey": "{{config.editorKey}}"
+  }
+}
+```
+
+- `url` 是完整固定地址，主机必须列在 `permissions.domains` 中。只允许 HTTPS 或本机回环 HTTP，不能含模板、账号、密码、片段或查询参数，不跟随重定向。
+- `model` 必填。`apiKey` 可省略，使用时以 Bearer 认证发送。两个字段均支持 `{{config.*}}`，密钥应由用户在 `configSchema` 的 `secret` 字段填写。
+- 宿主并行发送非流式 Chat Completions 请求。系统消息说明优选规则，用户消息为 JSON 字符串数组，按渠道顺序保留每条非空定稿，包括重复项。失败、跳过和未定稿的渠道不参与。全相同或只有一条原文时不发送。
+- `choices[0].message.content` 应只包含从 1 开始的编号，例如 `"2"`。可返回 `"0"` 弃选。每路限时 5 秒，响应上限 64 KiB。两路必须选中相同原文。异常、弃选或分歧时，宿主高亮本地推荐供手选，绝不将服务返回的文字直接写入输入框。
 
 ### 2.1.1 内嵌单色 `iconSvg` 规范
 
@@ -608,10 +628,11 @@ if __name__ == "__main__":
 
 插件源条目的 `icon` 和 `iconSvg` 字段均为可选：提供 `iconSvg` 后，用户在插件源列表中**安装前即可直接预览单色矢量 Logo**；省略时按协议显示默认 Tabler 图标（`openai-http` 云朵、`ws-stream` 拼图、`wyoming-tcp` 网络节点、`wyoming-stdio` 终端、`system-speech` 麦克风），并在安装后以目标 `.ovp.json` 内置的必填 `iconSvg` 为准。
 
-### 批量安装安全策略
+### 批量安装
 
-- 宿主会校验每个条目的 `sha256`（如提供）。
-- 批量安装会跳过需要本地执行权限的 `wyoming-stdio` 插件。请逐个点「查看并安装」，确认命令和参数后授权并安装。
+- 可以一次拖入多个 `.ovp.json` 文件、文件夹或 ZIP 压缩包，也可以从文件对话框选择 ZIP。可以把多个清单放在 ZIP 根目录或子目录。核对确认页中的插件及其权限后，点一次「确认安装」或「授权并安装」。
+- ZIP 导入只读取 `.ovp.json` 清单，包内的 `index.json`、脚本和其他附件不会安装。若插件依赖本地程序，请先按插件说明单独安装该程序。每个 ZIP 最大 32 MiB、最多 4096 个条目。每份清单解压后最大 512 KiB，一批最多处理 256 份本地文件或包内清单。
+- 从插件源批量安装时，宿主会校验条目提供的 `sha256`，并跳过需要本地执行权限的 `wyoming-stdio` 插件。可点击对应条目的「查看并安装」进行授权。
 
 ---
 

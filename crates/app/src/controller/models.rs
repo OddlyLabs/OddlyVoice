@@ -149,6 +149,10 @@ pub enum UiEvent {
     ControllerStopped,
     HookStatus(bool),
     PluginInstallFinished(Result<Box<InstalledPlugin>, String>),
+    PluginBatchInstallFinished {
+        installed: Vec<InstalledPlugin>,
+        failed: Vec<(PendingPluginImport, String)>,
+    },
     Level(f32),
     Hud(HudModel),
     Pick(PickModel),

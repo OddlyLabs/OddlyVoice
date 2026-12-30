@@ -1,6 +1,6 @@
 # ASR 接入实测记录
 
-接入矩阵记录于 2026 年 12 月 28 日。12 月 29 日补测了 Windows SAPI 和 Vosk 的[合成语音回放耗时](#合成语音回放耗时)。结果仅适用于本机、指定模型和本次样本。
+接入矩阵记录于 2026 年 12 月 28 日。12 月 29 日补测了 Windows SAPI 和 Vosk 的[合成语音回放耗时](#合成语音回放耗时)。12 月 30 日新增[真人录音优选对比](#真人录音优选对比)。结果仅适用于本机、指定模型和本次样本。
 
 ## 接入范围
 
@@ -82,6 +82,55 @@ cargo test --locked --offline -p oddly-core --lib windows_sapi_recognizes_speech
 cargo test --locked --offline -p oddly-core --test asr_local vosk -- --ignored --nocapture --test-threads=1
 ```
 
+## 真人录音优选对比
+
+从 [AISHELL-1](https://www.openslr.org/33/) 的公开测试集镜像 [TwinkStart/AISHELL-1](https://huggingface.co/datasets/TwinkStart/AISHELL-1) 抽取两批录音，每位说话人 4 条。首批 24 条来自 6 人，复测 32 条来自另外 8 人。两批共 784 个参考字符。每条都经过 Windows SAPI zh-CN、Vosk 0.3.45 small-cn-0.22 和 whisper.cpp 1.8.3 multilingual base。SAPI 按音频节奏回放，另外两路快速发送，三路均返回有效文本。
+
+字符错误率（CER）为插入、删除和替换次数之和除以参考字符总数。基本口径只保留字母和数字字符（含汉字）。第二种口径额外统一简繁、字宽和大小写，仅用于离线对照。ROVER 在字符级对齐后投票，表中范围来自三路引擎的六种输入顺序。MBR 对照按可供模型选择的候选组的 MBR 得分排序。
+
+| 策略 | 首批 24 条 | 独立说话人复测 32 条 |
+|---|---:|---:|
+| Vosk 单路 CER | 11.21% | 4.94% |
+| 票数优先推荐，基本口径 | 23.30%（79/339） | 8.76%（39/445） |
+| MBR 得分优先推荐，基本口径 | 23.30%（79/339） | 8.76%（39/445） |
+| 等权 ROVER，基本口径 | 22.42%–23.60% | 19.55%–20.67% |
+| 等权 ROVER，统一简繁等之后 | 17.99%–18.29% | 8.09%–8.31% |
+| 本地自动定稿规则走到提交的样本 | 0/24 | 0/32 |
+| 宽松归一化后整句过半，仅作对照 | 3/24，其中 3 条全对 | 11/32，其中 10 条全对 |
+
+两批的 56 条合并重跑后，票数优先和 MBR 得分优先均为 118/784 次字符编辑，本地自动定稿为 0/56。此次修复让正文相同、只漏句末标点的候选能参与本地一致判定，保留已有标点。控制器另用接近截图的结果验证，3/8 路同文、6 路有结果时推荐同文组并等待确认。3/5 路同文且其余渠道还在等待时，交付一次带问号原文。推荐、自动定稿和实际粘贴分开验证。
+
+两批均由 Vosk 单路取得最低 CER。由于录音来自同一套普通话朗读语料，Vosk 训练语料是否重合也未核实，这里没有设置固定的引擎优先级或权重。复测中宽松多数产生了错误结果，本地自动提交仍要求超过已启用渠道的一半，并检查其他已返回结果。
+
+### 开源参考
+
+- [NIST SCTK ROVER](https://github.com/usnistgov/SCTK/blob/master/doc/rover.htm) 是多路转写对齐与投票的参考实现。此次实跑了 [OpenVoiceOS 的 ROVER 实现](https://github.com/OpenVoiceOS/ovos-stt-plugin-rover/tree/8ccf89b93d577fff4613712cc792e8d20562d1e3)，直接使用三路已有转写作为输入。当前不引入等权融合。
+- [Kaldi](https://github.com/kaldi-asr/kaldi) 的 `lattice-combine` 和 `lattice-mbr-decode` 可参考如何组合带多条解码路径和分数的结果。OddlyVoice 接入的引擎通常只给最终文本，本轮未移植这套解码。
+- [ASR Consilium](https://github.com/ZFTurbo/asr_consilium) 可参考跨模型融合和离线指标对比。本轮未运行它的模型。
+
+### 复现真人录音对比
+
+在镜像 `test` 分割中，首批起始行号为 `300, 1200, 2400, 3600, 4800, 6000`。复测起始行号为 `560, 800, 1520, 2000, 2720, 2960, 3440, 4160`。行号从 0 开始，每个起始行取连续 4 条。将 WAV 和清单存入 `target/selection-audit/`。每份清单为 UTF-8 JSON 数组，每项包含 `wav`（相对清单的文件路径）和 `reference`（公开参考转写）。WAV 必须为 16 kHz 单声道 PCM16。
+
+先设置 `ODDLY_VOSK_PYTHON`、`ODDLY_VOSK_MODEL`、`ODDLY_WHISPER_SERVER` 和 `ODDLY_WHISPER_MODEL`。下例假定两份清单分别为 `corpus.json` 和 `holdout.json`。导出使用新文件的绝对路径，因为 Cargo 在测试所属包的目录内运行测试。转写、录音和模型均留在构建目录。
+
+```powershell
+$auditDir = (Resolve-Path 'target/selection-audit').Path
+foreach ($batch in 'corpus', 'holdout') {
+    $env:ODDLY_SELECTION_CORPUS = Join-Path $auditDir "$batch.json"
+    $env:ODDLY_SELECTION_EXPORT = Join-Path $auditDir "$batch-transcripts.json"
+    cargo test --locked --offline -p oddly-core --test asr_local score_real_transcripts -- --ignored --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "录音回放失败：$batch" }
+}
+```
+
+将固定提交 `8ccf89b93d577fff4613712cc792e8d20562d1e3` 的 `ovos_stt_plugin_rover/rover.py` 放在同一目录。对比脚本依赖 `numpy==2.6.0` 和 `opencc-python-reimplemented==0.1.7`。
+
+```powershell
+python scripts/asr-selection-audit.py --rover target/selection-audit/rover.py target/selection-audit/corpus-transcripts.json target/selection-audit/holdout-transcripts.json
+cargo test --locked --offline -p oddly-voice local_question_agreement_keeps_punctuation_and_respects_quorum
+```
+
 ## 界面核对
 
 插件页参考本机 Qoder 0.6.12（稳定构建 106320163）的侧栏、常用字号、控件高度和开关尺寸。精简已安装列表、配置区和添加入口，保留权限审查及浏览器同意提示。核对了宽窗、窄窗以及深色截图。共享组件库基线仍为 0.6.9。
@@ -110,4 +159,4 @@ cargo test --locked --offline -p oddly-core --test asr_local vosk -- --ignored -
 
 - 其他桌面浏览器和 macOS 系统语音需要在相应环境验证。Chrome 的结果不代表其他浏览器。
 - Chrome 默认模式曾出现网络错误，复跑通过。仍需扩大样本和网络环境，确认稳定性。在线服务仍需通过获授权的账号与端点验证真实音频、延迟和错误恢复。
-- 本地模型与系统识别均使用合成回放。真实麦克风和上屏延迟需要另行验证。
+- 本地模型与系统识别已验证合成语音和真人录音回放。实时麦克风、截图所示云端渠道组合、真实窗口粘贴及端到端上屏延迟仍待验证。

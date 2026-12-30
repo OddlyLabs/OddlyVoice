@@ -187,7 +187,8 @@ async fn stream_rounds() {
 async fn local_process_still_requires_explicit_approval() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/asr/vosk.ovp.json");
     let batch = import_local_paths(&[path]);
-    assert!(batch.errors.is_empty() && batch.installed.is_empty());
+    assert!(batch.errors.is_empty() && batch.local_indices.is_empty());
+    assert_eq!(batch.pending_review.len(), 1);
     let pending = batch.pending_review.into_iter().next().unwrap();
     assert!(pending.manifest.transport.requires_local_exec());
     let config = BTreeMap::from([

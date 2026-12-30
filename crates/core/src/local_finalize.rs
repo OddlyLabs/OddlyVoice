@@ -133,10 +133,18 @@ fn sensitive(text: &str) -> bool {
     })
 }
 
-fn without_optional_stop<'a, 'b>(tokens: &'a [&'b str]) -> &'a [&'b str] {
+fn split_sentence_end<'a, 'b>(tokens: &'a [&'b str]) -> (&'a [&'b str], Option<char>) {
     match tokens {
-        [.., prev, "。" | "."] if prev.ends_with(is_han) => &tokens[..tokens.len() - 1],
-        _ => tokens,
+        [.., prev, last] if prev.ends_with(is_han) => {
+            let mark = match *last {
+                "。" | "." => '.',
+                "？" | "?" => '?',
+                "！" | "!" => '!',
+                _ => return (tokens, None),
+            };
+            (&tokens[..tokens.len() - 1], Some(mark))
+        }
+        _ => (tokens, None),
     }
 }
 
@@ -147,6 +155,95 @@ fn agrees_on_spacing(a: &Transcript<'_>, b: &Transcript<'_>, count: usize) -> bo
                 && !sensitive(a.token(i - 1))
                 && !sensitive(a.token(i)))
     })
+}
+
+// Only fold Chinese pauses between Han characters and spaces beside an Arabic number.
+// Keep decimal points, signs, identifier boundaries and every other character verbatim.
+fn comparison_body(text: &str) -> (String, Option<char>) {
+    let mut chars = text.trim().chars().peekable();
+    let mut body = String::new();
+    let mut prev = ' ';
+    while let Some(c) = chars.next() {
+        if let Some(&next) = chars.peek() {
+            if (c == '，' && is_han(prev) && is_han(next))
+                || (c == ' '
+                    && ((is_han(prev) && next.is_ascii_digit())
+                        || (prev.is_ascii_digit() && is_han(next))))
+            {
+                continue;
+            }
+        } else if is_han(prev) && matches!(c, '。' | '？' | '！') {
+            return (body, Some(c));
+        }
+        body.push(c);
+        prev = c;
+    }
+    (body, None)
+}
+
+// Resolve a limit vs. a launch only next to a stated duration. Never rewrite a transcript.
+fn duration_limit(body: &str) -> Option<String> {
+    let (before, after) = body.split_once("上限")?;
+    if ![
+        "等待",
+        "耗时",
+        "时长",
+        "间隔",
+        "延迟",
+        "时间",
+        "用时",
+        "超时",
+        "时长的",
+        "时间的",
+    ]
+    .iter()
+    .any(|term| before.ends_with(term))
+    {
+        return None;
+    }
+    let amount = ["默认为", "默认是", "默认", "设置为", "设为", "为", "是", ""]
+        .into_iter()
+        .find_map(|prefix| after.strip_prefix(prefix))?;
+    let unit = amount.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let number = &amount[..amount.len() - unit.len()];
+    if number.parse::<f64>().is_err()
+        || !["毫秒", "秒", "分钟", "小时"]
+            .iter()
+            .any(|u| unit.starts_with(u))
+    {
+        return None;
+    }
+    Some(format!("{before}上线{after}"))
+}
+
+fn formatted_original(texts: &[&str]) -> Option<usize> {
+    let rows: Vec<_> = texts.iter().map(|s| comparison_body(s)).collect();
+    let mut target = &rows[0].0;
+    if !rows.iter().all(|(body, _)| body == target) {
+        // Require two independent transcriptions of the contextual reading and
+        // agreement everywhere else, including the literal number and unit.
+        target = &rows.iter().find(|(s, _)| s.contains("上限"))?.0;
+        let alternative = duration_limit(target)?;
+        if rows.iter().filter(|(body, _)| body == target).count() < 2
+            || rows
+                .iter()
+                .any(|(body, _)| body != target && *body != alternative)
+        {
+            return None;
+        }
+    }
+    let marks: Vec<_> = rows.iter().filter_map(|(_, mark)| *mark).collect();
+    let end = if marks.is_empty() {
+        None
+    } else {
+        Some(
+            *marks
+                .iter()
+                .find(|m| marks.iter().filter(|n| n == m).count() > marks.len() / 2)?,
+        )
+    };
+    rows.iter()
+        .position(|(body, mark)| body == target && *mark == end)
 }
 
 /// Inputs are ready, viable transcripts from distinct channels, preferred first.
@@ -170,14 +267,32 @@ pub fn finalize(
         .collect::<Option<Vec<_>>>()?;
     let tokens: Vec<_> = parsed.iter().map(Transcript::tokens).collect();
     let base = &parsed[0];
-    let reference = without_optional_stop(&tokens[0]);
-    if tokens.iter().zip(&parsed).all(|(row, parsed)| {
-        without_optional_stop(row) == reference && agrees_on_spacing(base, parsed, reference.len())
-    }) {
-        return Some(Finalization::Original(0));
+    let (reference, _) = split_sentence_end(&tokens[0]);
+    let mut marked = None;
+    if tokens
+        .iter()
+        .zip(&parsed)
+        .enumerate()
+        .all(|(i, (row, parsed))| {
+            let (body, mark) = split_sentence_end(row);
+            if let Some(mark) = mark {
+                let (_, first_mark) = *marked.get_or_insert((i, mark));
+                if mark != first_mark {
+                    return false;
+                }
+            }
+            body == reference && agrees_on_spacing(base, parsed, reference.len())
+        })
+    {
+        // Keep an explicit end mark if another channel omitted it.
+        return Some(Finalization::Original(marked.map_or(0, |(i, _)| i)));
     }
     if !allow_fusion || texts.len() < 3 {
         return None;
+    }
+
+    if let Some(i) = formatted_original(texts) {
+        return Some(Finalization::Original(i));
     }
 
     let columns: Vec<_> = tokens
@@ -220,7 +335,10 @@ pub fn finalize(
             .zip(&bounds)
             .map(|(p, &(l, r))| p.between(l, r))
             .collect();
-        if spans.iter().any(|span| sensitive(span)) {
+        // Do not majority-vote away a unit immediately after a numeral.
+        if base.token(left).ends_with(|c: char| c.is_ascii_digit())
+            || spans.iter().any(|span| sensitive(span))
+        {
             return None;
         }
         // Vote for full spans to avoid inventing a word from several minority fragments.
@@ -292,6 +410,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_chinese_end_mark_keeps_the_original_punctuation() {
+        let bare = "测试现在本地处理效果怎么样";
+        let question = "测试现在本地处理效果怎么样？";
+        let ascii_question = "测试现在本地处理效果怎么样?";
+        let statement = "测试现在本地处理效果怎么样。";
+        assert_eq!(
+            finalize(&[bare, question, ascii_question], 5, false),
+            Some(Finalization::Original(1))
+        );
+        assert_eq!(finalize(&[bare, question, ascii_question], 6, true), None);
+        assert_eq!(finalize(&[bare, question, statement], 3, true), None);
+        assert_eq!(
+            finalize(&["请检查设置", "请检查设置！"], 2, true),
+            Some(Finalization::Original(1))
+        );
+        assert_eq!(finalize(&["请检查设置", "请！检查设置"], 2, true), None);
+        assert_eq!(finalize(&["x.y", "x.y?"], 2, true), None);
+    }
+
+    #[test]
     fn protects_numbers_negation_and_meaningful_ascii_punctuation() {
         for (a, b) in [
             ("余额是3.14元请核对", "余额是314元请核对"),
@@ -299,10 +437,12 @@ mod tests {
             ("请确认可以提交申请", "请确认不可以提交申请"),
             ("请再次确认费率是5%再操作", "请再次确认费率是15%再操作"),
             ("当前是-5度请核对", "当前是5度请核对"),
+            ("等待上限是3秒后继续", "等待上限是3分钟后继续"),
         ] {
             assert_eq!(finalize(&[a, a, b], 3, true), None, "{a} / {b}");
         }
         assert_eq!(finalize(&["foo-bar", "foobar"], 2, true), None);
+        assert_eq!(duration_limit("产品上限3小时后"), None);
         assert_eq!(finalize(&["x= -1", "x=-1"], 2, true), None);
     }
 
@@ -315,6 +455,37 @@ mod tests {
         assert_eq!(finalize(&[a, b, c], 3, true), None);
         assert_eq!(finalize(&[a, a, "请去会议室讨论"], 3, true), None);
         assert_eq!(finalize(&[a, a, "下周末去动物园吧"], 3, true), None);
+    }
+
+    #[test]
+    fn formatting_preserves_numbers_and_requires_context_for_homophones() {
+        let a = "请把等待上限设为 1.5 秒，谢谢。";
+        let b = "请把等待上限设为1.5秒谢谢";
+        let c = "请把等待上线设为1.5秒谢谢";
+        assert_eq!(
+            finalize(&[c, a, b, c], 5, true),
+            Some(Finalization::Original(1))
+        );
+        assert_eq!(
+            finalize(&[b, a, b], 3, true),
+            Some(Finalization::Original(1))
+        );
+        assert_eq!(finalize(&[a, b, c], 5, false), None);
+        for other in [
+            "请把等待上限设为15秒谢谢",
+            "请把等待上限设为1.5分谢谢",
+            "请不要把等待上限设为1.5秒谢谢",
+        ] {
+            assert_eq!(finalize(&[a, b, other], 3, true), None);
+        }
+        assert_eq!(
+            finalize(
+                &["项目上线，谢谢。", "项目上限谢谢", "项目上线谢谢"],
+                3,
+                true
+            ),
+            None
+        );
     }
 
     #[test]

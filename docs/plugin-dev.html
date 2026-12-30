@@ -460,7 +460,7 @@
           </p>
 
           <div class="callout">
-            在 <strong>插件管理 → 添加插件</strong> 中创建 OpenAI 兼容接口、导入 <code>.ovp.json</code> 或订阅 <code>index.json</code> 插件源。安装后可在 <strong>已安装插件</strong> 中配置、测试和选用。HTTP 连接测试只发送 HEAD，实际转写请用简短试录验证。
+            在 <strong>插件管理 → 添加插件</strong> 中创建 OpenAI 兼容接口、导入 <code>.ovp.json</code> 或订阅 <code>index.json</code> 插件源。也可以拖入 ZIP 压缩包，核对包内插件清单后批量安装。安装后可在 <strong>已安装插件</strong> 中配置、测试和选用。HTTP 连接测试只发送 HEAD，实际转写请用简短试录验证。
           </div>
 
           <div class="table-wrap">
@@ -535,10 +535,19 @@
                 <tr><td><code>requiresLogin</code></td><td>否</td><td>布尔值（默认 <code>false</code>）；设为 <code>true</code> 时在列表与浮窗展示「需登录」徽章。</td></tr>
                 <tr><td><code>permissions</code></td><td>是</td><td><code>domains</code>：允许访问的域名白名单（支持 <code>*.example.com</code>）；<code>localExec</code>：<code>wyoming-stdio</code> 必须设为 <code>true</code>。</td></tr>
                 <tr><td><code>configSchema</code></td><td>否</td><td>声明用户配置表单项，支持 <code>text</code> / <code>secret</code> / <code>url</code> / <code>number</code> / <code>boolean</code>。开关的 <code>default</code> 必须是字符串 <code>"true"</code> 或 <code>"false"</code>。</td></tr>
+                <tr><td><code>textSelection</code></td><td>否</td><td>可选的文字优选服务。仅在「智能定稿 → 二次编辑优选」中选中后接收全部渠道的有效原文。</td></tr>
                 <tr><td><code>transport</code></td><td>是</td><td>具体传输协议配置（由 <code>protocol</code> 字段区分）。</td></tr>
               </tbody>
             </table>
           </div>
+
+          <h3>二次编辑优选</h3>
+          <p>清单顶层可增加 <code>textSelection</code>。<code>url</code> 使用域名白名单内的固定 HTTPS 地址或回环 HTTP 地址，不支持模板、查询参数、凭据、片段或重定向。<code>model</code> 和可选的 <code>apiKey</code> 可引用配置字段。变更服务地址后用户需要重新选择。</p>
+          <pre><code>"textSelection": {
+  "url": "http://127.0.0.1:11434/v1/chat/completions",
+  "model": "{{config.editorModel}}"
+}</code></pre>
+          <p>非流式 Chat Completions 请求的用户消息是全部有效原句组成的 JSON 数组，保留重复项，不含录音。只有一条或原文相同时不发送。<code>choices[0].message.content</code> 只返回从 1 开始的编号，0 表示弃选。单路限时 5 秒，响应上限 64 KiB。两路选择相同原句才自动填入，分歧或失败时保留候选供手选。</p>
 
           <h2 id="interpolation">模板插值与 JSONPath 提取</h2>
           <ul>

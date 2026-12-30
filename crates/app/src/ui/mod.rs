@@ -327,6 +327,9 @@ impl AppHub {
             || self.snapshot_settings.llm.system_prompt != next.llm.system_prompt
             || self.snapshot_settings.llm.timeout_ms != next.llm.timeout_ms;
         let jev_changed = self.snapshot_settings.jev.mode != next.jev.mode
+            || self.snapshot_settings.jev.editors != next.jev.editors
+            || (next.jev.mode == jev::JevMode::Edit
+                && self.snapshot_settings.plugin_configs != next.plugin_configs)
             || self.snapshot_settings.jev.endpoint != next.jev.endpoint
             || self.snapshot_settings.jev.key != next.jev.key
             || self.snapshot_settings.jev.model != next.jev.model
@@ -479,7 +482,7 @@ impl AppHub {
         });
     }
 
-    /// 导入指定的本地文件路径列表（支持拖拽单/多文件、文件夹或本地 index.json）
+    /// 导入拖入的本地清单、文件夹、ZIP 压缩包或 index.json 插件源。
     pub fn import_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() || self.import_blocked() {
             return;
@@ -629,6 +632,41 @@ impl AppHub {
         });
     }
 
+    pub fn confirm_pending_import_batch(
+        &mut self,
+        approved_local_exec: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.plugin_import_status, ImportStatus::Busy) || self.pending_import.is_none()
+        {
+            return;
+        }
+        let mut pending = Vec::with_capacity(self.pending_import_count());
+        if let Some(first) = self.pending_import.take() {
+            pending.push(first);
+        }
+        pending.extend(self.pending_import_queue.drain(..));
+        self.plugin_import_status = ImportStatus::Busy;
+        cx.emit(HubChanged::Plugins);
+        cx.notify();
+        let tx = self.ui_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut installed = Vec::new();
+            let mut failed = Vec::new();
+            for item in pending {
+                let approved = approved_local_exec && item.manifest.transport.requires_local_exec();
+                match plugin::install_plugin(&item, approved) {
+                    Ok(plugin) => installed.push(plugin),
+                    Err(error) => {
+                        let message = format!("{}：{error:#}", item.manifest.name);
+                        failed.push((item, message));
+                    }
+                }
+            }
+            let _ = tx.send(UiEvent::PluginBatchInstallFinished { installed, failed });
+        });
+    }
+
     fn finish_pending_install(
         &mut self,
         result: Result<Box<InstalledPlugin>, String>,
@@ -667,6 +705,17 @@ impl AppHub {
         if !matches!(self.plugin_import_status, ImportStatus::Ok(_, Some(_))) {
             self.plugin_import_status = ImportStatus::Idle;
         }
+        cx.emit(HubChanged::Plugins);
+        cx.notify();
+    }
+
+    pub fn cancel_pending_import_batch(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.plugin_import_status, ImportStatus::Busy) {
+            return;
+        }
+        self.pending_import = None;
+        self.pending_import_queue.clear();
+        self.plugin_import_status = ImportStatus::Idle;
         cx.emit(HubChanged::Plugins);
         cx.notify();
     }
@@ -910,10 +959,21 @@ impl AppHub {
         cx.emit(HubChanged::TestStatus);
         cx.notify();
         let ui_tx = self.ui_tx.clone();
+        let editors = (cfg.mode == jev::JevMode::Edit)
+            .then(|| self.snapshot_settings.text_editors(&self.plugins));
         tokio::spawn(async move {
-            let res = jev::test_selection(&cfg)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res = match editors {
+                Some(Ok(engines)) => {
+                    plugin::selection::choose(
+                        &engines,
+                        &["今天下午三点开会".into(), "今天下午三点开灰".into()],
+                    )
+                    .await
+                }
+                Some(Err(e)) => Err(e),
+                None => jev::test_selection(&cfg).await,
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = ui_tx.send(UiEvent::JevTestFinished { request_id, res });
         });
     }
@@ -1085,6 +1145,29 @@ impl AppHub {
             UiEvent::PluginInstallFinished(result) => {
                 self.finish_pending_install(result, cx);
             }
+            UiEvent::PluginBatchInstallFinished { installed, failed } => {
+                let (mut pending, errors): (VecDeque<_>, Vec<_>) = failed.into_iter().unzip();
+                self.pending_import = pending.pop_front();
+                self.pending_import_queue = pending;
+                self.plugin_import_status = if errors.is_empty() {
+                    ImportStatus::Ok(
+                        format!("已安装 {} 个插件", installed.len()),
+                        Some(ImportDestination::Installed(None)),
+                    )
+                } else {
+                    ImportStatus::Err(format!(
+                        "已安装 {} 个，失败 {} 个：{}",
+                        installed.len(),
+                        errors.len(),
+                        errors.join("；")
+                    ))
+                };
+                if !installed.is_empty() {
+                    self.add_installed_plugins(installed, cx);
+                }
+                cx.emit(HubChanged::Plugins);
+                cx.notify();
+            }
             UiEvent::Level(v) => {
                 self.level = v;
                 self.level_history.push(v, Instant::now());
@@ -1179,20 +1262,14 @@ impl AppHub {
                 cx.emit(HubChanged::Plugins);
             }
             UiEvent::LocalBatchImportFinished(res) => {
-                let installed_count = res.installed.len();
                 let review_count = res.pending_review.len();
                 let index_count = res.local_indices.len();
                 let error_count = res.errors.len();
 
-                let destination = match (res.installed.as_slice(), res.local_indices.as_slice()) {
-                    ([plugin], _) => Some(ImportDestination::Installed(Some(
-                        plugin.manifest.id.clone(),
-                    ))),
-                    ([], [(url, _)]) => Some(ImportDestination::Source(url.clone())),
-                    ([], _) => None,
-                    _ => Some(ImportDestination::Installed(None)),
+                let destination = match res.local_indices.as_slice() {
+                    [(url, _)] => Some(ImportDestination::Source(url.clone())),
+                    _ => None,
                 };
-                self.add_installed_plugins(res.installed, cx);
                 let mut new_sources: Vec<String> = Vec::new();
                 for (path_str, idx) in res.local_indices {
                     if !self.snapshot_settings.plugin_sources.contains(&path_str)
@@ -1219,25 +1296,12 @@ impl AppHub {
                     }
                 }
 
-                if installed_count == 0 && index_count == 0 && error_count == 0 && review_count == 1
-                {
-                    self.plugin_import_status = ImportStatus::Idle;
-                } else if installed_count == 0
-                    && index_count == 0
-                    && review_count == 0
-                    && error_count > 0
-                {
+                if index_count == 0 && review_count == 0 && error_count > 0 {
                     self.plugin_import_status = ImportStatus::Err(res.errors.join("；"));
                 } else {
                     let mut parts = Vec::new();
-                    if installed_count > 0 {
-                        parts.push(format!("已直接安装 {installed_count} 个本地插件"));
-                    }
                     if index_count > 0 {
                         parts.push(format!("已识别 {index_count} 个本地插件源"));
-                    }
-                    if review_count > 0 {
-                        parts.push(format!("{review_count} 个插件待安全审查"));
                     }
                     if error_count > 0 {
                         parts.push(format!(

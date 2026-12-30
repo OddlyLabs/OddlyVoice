@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-screenshots = ["gpui-kit/test-support"]
+screenshots = ["gpui-kit/test-support", "dep:zip"]
 
 [dependencies]
 oddly-core = { path = "../core" }
@@ -29,6 +29,7 @@ tray-icon = "0.28"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rust-embed = { version = "8", features = ["include-exclude", "debug-embed"] }
 raw-window-handle = "0.6"
+zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

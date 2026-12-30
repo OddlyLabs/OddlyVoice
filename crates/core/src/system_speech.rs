@@ -626,7 +626,6 @@ mod win_imp {
                 .context("启动 Windows 系统语音识别失败")?;
 
             let mut committed = String::new();
-            let mut latest_hyp = String::new();
             let mut eof_since: Option<Instant> = None;
             let mut ended = false;
 
@@ -643,14 +642,13 @@ mod win_imp {
                     let event_id = ev._bitfield & 0xFFFF;
                     if event_id == SPEI_HYPOTHESIS.0 {
                         if let Some(hyp) = extract_event_text(&ev) {
-                            latest_hyp = hyp;
-                            let preview = format!("{committed}{latest_hyp}");
+                            // SAPI may reject hypotheses. They are for preview only.
+                            let preview = format!("{committed}{hyp}");
                             partial(&preview);
                         }
                     } else if event_id == SPEI_RECOGNITION.0 {
                         if let Some(seg) = extract_event_text(&ev) {
                             committed.push_str(&seg);
-                            latest_hyp.clear();
                             partial(&committed);
                         }
                     } else if event_id == SPEI_END_SR_STREAM.0 {
@@ -676,16 +674,11 @@ mod win_imp {
                 if !eof_flag.load(Ordering::Acquire) {
                     bail!("Windows 听写在录音结束前停止，请检查所选语音识别包");
                 }
-                if !ended && committed.is_empty() && latest_hyp.is_empty() {
+                if !ended && committed.is_empty() {
                     bail!("等待 Windows 听写结果超时");
                 }
             }
-            let out = if committed.is_empty() {
-                latest_hyp
-            } else {
-                committed
-            };
-            Ok(out.trim().to_string())
+            Ok(committed.trim().to_string())
         }
     }
 

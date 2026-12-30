@@ -161,7 +161,16 @@ try {
     $portableMb = [math]::Round($size / 1MB, 2)
     $releaseUrlBase = "$baseUrl/v$version"
     $mdLines = [System.Collections.Generic.List[string]]::new()
-    if ($version -eq '0.1.10') {
+    if ($version -eq '0.1.11') {
+        $mdLines.Add("## v0.1.11 更新说明")
+        $mdLines.Add("")
+        $mdLines.Add("- LLM 融合定稿支持获取、搜索并选择模型，可继续手动填写模型名称。")
+        $mdLines.Add("- 多渠道自动上屏可独立控制，新增二次编辑优选，并改进本地定稿。")
+        $mdLines.Add("- 支持从 ZIP 压缩包批量导入插件清单，更新助手会保留已有回滚备份。")
+        $mdLines.Add("")
+        $mdLines.Add("**从 v0.1.8 或更早版本升级**的用户请手动安装新版或替换便携版。v0.1.9 起更新清单使用新的签名密钥。")
+        $mdLines.Add("")
+    } elseif ($version -eq '0.1.10') {
         $mdLines.Add("## v0.1.10 更新说明")
         $mdLines.Add("")
         $mdLines.Add("- 新增听写耗时统计，可在「设置 → 版本与更新」开启。")

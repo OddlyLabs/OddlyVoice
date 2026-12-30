@@ -1458,14 +1458,14 @@ pub fn open_folder(path: &std::path::Path) {
     shell_open_wide(&target);
 }
 
-/// 打开 Windows 原生文件选择对话框，支持单选或多选本地 `.ovp.json` / `.json` 插件清单（或本地 `index.json`）
+/// 打开 Windows 原生文件选择对话框，支持多选本地插件清单、插件源或 ZIP 压缩包。
 pub fn pick_plugin_files() -> Vec<std::path::PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut filter: Vec<u16> =
-        "OddlyVoice 插件 (*.ovp.json;*.json)\0*.ovp.json;*.json\0所有文件 (*.*)\0*.*\0\0"
+        "OddlyVoice 插件 (*.json;*.zip)\0*.json;*.zip\0所有文件 (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
     let title: Vec<u16> = "导入本地 OddlyVoice 插件（支持多选）\0"

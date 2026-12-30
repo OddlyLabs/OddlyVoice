@@ -22,6 +22,7 @@ base64 = "0.22"
 hex = "0.4"
 dirs = "5"
 url = "2"
+zip.workspace = true
 
 [dev-dependencies]
 hound = "3"

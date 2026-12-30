@@ -129,6 +129,129 @@ impl SettingsView {
         if let Some(pending) = &hub.pending_import {
             let review_count = hub.pending_import_count();
             let review_e = self.review_ease(reduce);
+            if review_count > 1 {
+                let batch: Vec<_> = hub
+                    .pending_import
+                    .iter()
+                    .chain(hub.pending_import_queue.iter())
+                    .collect();
+                let needs_exec = batch
+                    .iter()
+                    .any(|item| item.manifest.transport.requires_local_exec());
+                let mut review = ui
+                    .card()
+                    .id("import-review-batch")
+                    .p(ui.s(16.))
+                    .mt(px((1.0 - review_e) * 6.0))
+                    .opacity(0.3 + 0.7 * review_e)
+                    .gap(ui.s(10.))
+                    .border_color(ui.role("primary-border"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("确认安装 {review_count} 个插件")),
+                    )
+                    .child(note(ui, "请核对整批插件及其权限。确认后一次安装。"));
+                for item in &batch {
+                    let manifest = &item.manifest;
+                    let mut row = column()
+                        .gap(ui.s(3.))
+                        .p(ui.s(9.))
+                        .rounded(ui.s(7.))
+                        .bg(ui.role("bg-elevated"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(manifest.name.clone()),
+                        )
+                        .child(note(
+                            ui,
+                            format!(
+                                "{} · v{} · {}",
+                                manifest.id,
+                                manifest.version,
+                                manifest.transport.protocol_label()
+                            ),
+                        ));
+                    if item.already_installed {
+                        row = row.child(
+                            note(ui, "将替换已安装的同名插件。").text_color(ui.role("warning")),
+                        );
+                    }
+                    if let TransportSpec::WyomingStdio { command, args, .. } = &manifest.transport {
+                        row = row.child(
+                            note(
+                                ui,
+                                format!("将执行本地命令：{} {}", command, args.join(" ")),
+                            )
+                            .text_color(ui.role("warning")),
+                        );
+                        if manifest.transport.has_templated_command() {
+                            row = row.child(
+                                note(ui, "程序路径由配置决定。只填写可信的本机程序路径。")
+                                    .text_color(ui.role("warning")),
+                            );
+                        }
+                    } else if !manifest.permissions.domains.is_empty() {
+                        row = row.child(note(
+                            ui,
+                            format!("允许访问：{}", manifest.permissions.domains.join(", ")),
+                        ));
+                    }
+                    review = review.child(row);
+                }
+                if needs_exec {
+                    review = review.child(note(
+                        ui,
+                        "获得授权的插件可以运行本地程序，子进程可自行联网。请仅安装可信插件。",
+                    ));
+                }
+                let batch_key: Vec<_> = batch
+                    .iter()
+                    .map(|item| (item.manifest.id.clone(), item.sha256.clone()))
+                    .collect();
+                review = review.child(
+                    row()
+                        .gap(ui.s(8.))
+                        .flex_wrap()
+                        .justify_end()
+                        .child(
+                            ui.button("cancel-import-batch", Variant::Outline, Size::Medium)
+                                .child("取消")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.show_import_json = false;
+                                    view.hub
+                                        .update(cx, |hub, cx| hub.cancel_pending_import_batch(cx));
+                                })),
+                        )
+                        .child(
+                            ui.primary_button(
+                                "confirm-import-batch",
+                                if needs_exec {
+                                    "授权并安装"
+                                } else {
+                                    "确认安装"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.hub.update(cx, |hub, cx| {
+                                        if hub
+                                            .pending_import
+                                            .iter()
+                                            .chain(&hub.pending_import_queue)
+                                            .map(|item| (&item.manifest.id, &item.sha256))
+                                            .eq(batch_key.iter().map(|(id, sha)| (id, sha)))
+                                        {
+                                            hub.confirm_pending_import_batch(needs_exec, cx);
+                                        }
+                                    });
+                                },
+                            )),
+                        ),
+                );
+                return body.child(review);
+            }
             let m = &pending.manifest;
             let needs_exec = m.transport.requires_local_exec();
             let templated_cmd = m.transport.has_templated_command();
@@ -165,12 +288,6 @@ impl SettingsView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(format!("确认安装 {}", m.name)),
                                         )
-                                        .when(review_count > 1, |r| {
-                                            r.child(ui.badge(
-                                                format!("待确认 {review_count} 个"),
-                                                Tone::Warning,
-                                            ))
-                                        })
                                         .child(ui.badge(format!("v{}", m.version), Tone::Neutral))
                                         .child(ui.badge(m.transport.protocol_label(), Tone::Info))
                                         .when(m.needs_login(), |r| {
@@ -236,28 +353,7 @@ impl SettingsView {
                                     .child("程序路径由配置决定。只填写可信的本机程序路径。"),
                             )
                         })
-                        .child(
-                            row()
-                                .gap(ui.s(8.))
-                                .child(
-                                    ui.switch(
-                                        "approve-local-exec",
-                                        "授权执行本地命令",
-                                        SwitchSize::Small,
-                                        self.approve_local_exec,
-                                    )
-                                    .on_change({
-                                        let owner = cx.weak_entity();
-                                        move |on, _, _, cx| {
-                                            let _ = owner.update(cx, |v, cx| {
-                                                v.approve_local_exec = on;
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                                )
-                                .child(note(ui, "我信任此程序并授权执行。子进程可自行联网。")),
-                        ),
+                        .child(note(ui, "子进程可自行联网，请仅授权可信程序。")),
                 );
             }
 
@@ -282,7 +378,6 @@ impl SettingsView {
                 );
             }
 
-            let can_confirm = !needs_exec || self.approve_local_exec;
             let pending_key = (m.id.clone(), pending.sha256.clone());
             review = review.child(
                 row()
@@ -305,32 +400,31 @@ impl SettingsView {
                     .child(div().flex_1())
                     .child(
                         ui.button("cancel-import", Variant::Outline, Size::Medium)
-                            .child(if review_count > 1 {
-                                "跳过此插件"
-                            } else {
-                                "取消安装"
-                            })
+                            .child("取消安装")
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.approve_local_exec = false;
                                 v.show_import_json = false;
                                 v.hub.update(cx, |h, cx| h.cancel_pending_import(cx));
                             })),
                     )
                     .child(
-                        ui.primary_button("confirm-import", "确认安装")
-                            .disabled(!can_confirm)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let approved = std::mem::take(&mut v.approve_local_exec);
-                                cx.notify();
-                                v.hub.update(cx, |h, cx| {
-                                    if h.pending_import.as_ref().is_some_and(|p| {
-                                        p.manifest.id == pending_key.0 && p.sha256 == pending_key.1
-                                    }) && v.pending_import_key.as_ref() == Some(&pending_key)
-                                    {
-                                        h.confirm_pending_import(approved, cx);
-                                    }
-                                });
-                            })),
+                        ui.primary_button(
+                            "confirm-import",
+                            if needs_exec {
+                                "授权并安装"
+                            } else {
+                                "确认安装"
+                            },
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.hub.update(cx, |h, cx| {
+                                if h.pending_import.as_ref().is_some_and(|p| {
+                                    p.manifest.id == pending_key.0 && p.sha256 == pending_key.1
+                                }) && h.pending_import_queue.is_empty()
+                                {
+                                    h.confirm_pending_import(needs_exec, cx);
+                                }
+                            });
+                        })),
                     ),
             );
             return body.child(review.id("import-review"));
@@ -370,15 +464,6 @@ impl SettingsView {
             .p(ui.s(12.))
             .gap(ui.s(8.))
             .child(section(ui, "导入插件").mt(px(0.)))
-            .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
-                style.bg(ui.role("primary-bg")).border_color(ui.primary())
-            })
-            .on_drop(cx.listener(|v, paths: &gpui_kit::ExternalPaths, _, cx| {
-                if !v.hub.read(cx).import_blocked() {
-                    let list = paths.paths().to_vec();
-                    v.begin_plugin_import(cx, |h, cx| h.import_local_paths(list, cx));
-                }
-            }))
             .child(
                 row()
                     .gap(ui.s(8.))
@@ -410,9 +495,9 @@ impl SettingsView {
                                 v.begin_plugin_import(cx, AppHub::import_plugin_from_file)
                             })),
                     )
-                    .child(note(ui, "支持拖入清单或文件夹")),
+                    .child(note(ui, "支持拖入清单、文件夹或 ZIP 压缩包")),
             );
-        body = body.child(endpoint).child(import);
+        body = body.child(import).child(endpoint);
 
         // 插件源列表
         if s.plugin_sources.is_empty() {

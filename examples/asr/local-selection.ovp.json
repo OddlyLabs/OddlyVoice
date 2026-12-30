@@ -1,0 +1,17 @@
+{
+  "ovpp": 1,
+  "id": "local-selection",
+  "name": "系统语音与本机文字优选",
+  "shortName": "本机优选",
+  "description": "使用系统语音识别。可在智能定稿中单独选用本机文字服务，需先启动兼容 Chat Completions 的服务并填写模型名。",
+  "iconSvg": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M4 6h16M4 12h8M4 18h5M13 17l3 3 5-7'/></svg>",
+  "permissions": {"domains": ["127.0.0.1"]},
+  "configSchema": [
+    {"key": "editorModel", "type": "text", "label": "本机优选模型", "required": true}
+  ],
+  "transport": {"protocol": "system-speech"},
+  "textSelection": {
+    "url": "http://127.0.0.1:11434/v1/chat/completions",
+    "model": "{{config.editorModel}}"
+  }
+}

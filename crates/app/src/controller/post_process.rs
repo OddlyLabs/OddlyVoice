@@ -81,7 +81,7 @@ impl Controller {
         let llm_configured = self.settings().llm.is_configured();
         let jev_active = self.settings().jev.is_active();
         let wait_ms = self.settings().jev.selection_wait_ms.clamp(500, 5000);
-        if llm_configured || !jev_active {
+        if llm_configured || !jev_active || self.settings().jev.mode == JevMode::Edit {
             return;
         }
         let generation = self.generation;
@@ -118,6 +118,22 @@ impl Controller {
         }
         self.sync_picking_hook();
         self.emit_pick(None);
+    }
+
+    fn present_row(&mut self, row: usize) {
+        if self.settings().auto_insert() {
+            self.commit_row(row, false);
+            return;
+        }
+        if let Session::Pick(pick) = &mut self.session {
+            pick.jev_started = true;
+            pick.jev_status = JevStatus::Idle;
+            if !pick.user_picked && !pick.history_open {
+                pick.sel_final = false;
+                pick.sel = row;
+            }
+        }
+        self.show_manual_choices();
     }
 
     fn finalize_locally(
@@ -158,7 +174,7 @@ impl Controller {
         };
         match decision {
             Some(Finalization::Original(i)) => {
-                self.commit_row(eval_rows[viable[i]], false);
+                self.present_row(eval_rows[viable[i]]);
                 return;
             }
             Some(Finalization::Fused {
@@ -174,7 +190,15 @@ impl Controller {
                         source_provider: None,
                     });
                 }
-                self.choose_final(crate::timing::Route::Automatic);
+                if self.settings().auto_insert() {
+                    self.choose_final(crate::timing::Route::Automatic);
+                } else {
+                    if let Session::Pick(pick) = &mut self.session {
+                        pick.jev_started = true;
+                        pick.sel_final = true;
+                    }
+                    self.show_manual_choices();
+                }
                 return;
             }
             None if !settled => return,
@@ -185,7 +209,8 @@ impl Controller {
             .prefer_vocabulary_row(eval_rows, report)
             .or_else(|| preferred.map(|i| eval_rows[i]));
         if let Session::Pick(pick) = &mut self.session {
-            pick.jev_started = true;
+            // A late channel can break a tie until the user takes over.
+            pick.jev_started = !pick.any_pending() || pick.user_picked || pick.history_open;
             pick.jev_status = JevStatus::LowConfidence;
             pick.expanded = true;
             if !pick.user_picked
@@ -288,6 +313,18 @@ impl Controller {
 
         // 次选本地定稿或决策模型。两种模式使用各自的触发规则。
         if jev_active {
+            let editing = jev_cfg.mode == JevMode::Edit;
+            // An editor sees the complete batch, even if another mode would already have a quorum.
+            if editing {
+                if !finished_all {
+                    return;
+                }
+                if matches!(&self.session, Session::Pick(pick) if pick.capture_lost || pick.user_picked || pick.history_open)
+                {
+                    self.show_manual_choices();
+                    return;
+                }
+            }
             let local = jev_cfg.mode == JevMode::Local;
             let needed = needed_threshold.needed(active_total);
             let needed = if local { active_total / 2 + 1 } else { needed };
@@ -298,7 +335,7 @@ impl Controller {
             if final_indices.len() < 2 {
                 if finished_all && final_indices.len() == 1 {
                     // 已无其他结果可等时保留原有的单条交付行为。
-                    self.commit_row(final_indices[0], false);
+                    self.present_row(final_indices[0]);
                 } else if finished_all || force_now {
                     self.show_manual_choices();
                 }
@@ -306,7 +343,7 @@ impl Controller {
             }
 
             let (eval_rows, report) = self.evaluate_pick_consensus(
-                !local && jev_cfg.skip_similar,
+                !local && !editing && jev_cfg.skip_similar,
                 if local {
                     0.92
                 } else {
@@ -314,12 +351,38 @@ impl Controller {
                 },
             );
             if local {
-                self.finalize_locally(active_total, finished_all || force_now, &eval_rows, &report);
+                let expired = matches!(&self.session, Session::Pick(p) if p.jev_status == JevStatus::LowConfidence);
+                self.finalize_locally(
+                    active_total,
+                    finished_all || force_now || expired,
+                    &eval_rows,
+                    &report,
+                );
                 return;
             }
             let fallback_row = report
                 .recommended_index
                 .and_then(|idx| eval_rows.get(idx).copied());
+
+            if editing {
+                let Session::Pick(pick) = &self.session else {
+                    return;
+                };
+                // Keep duplicate votes, but never ask the service to choose between identical strings.
+                let texts: Vec<_> = eval_rows
+                    .iter()
+                    .map(|&i| pick.rows[i].text.clone())
+                    .collect();
+                if texts.iter().all(|s| s == &texts[0]) {
+                    self.present_row(eval_rows[0]);
+                    return;
+                }
+                let editors = settings.text_editors(&self.plugins);
+                self.start_selection(post_gen, eval_rows, fallback_row, async move {
+                    oddly_core::plugin::selection::choose(&editors?, &texts).await
+                });
+                return;
+            }
 
             // 命中本地精确一致或高共识快速通道 → 0ms 直接上屏，免去模型延迟与 Token
             let votes = match report.decision {
@@ -332,7 +395,7 @@ impl Controller {
                 && let Some((local_idx, _)) = report.direct_pick()
                 && let Some(&row_idx) = eval_rows.get(local_idx)
             {
-                self.commit_row(row_idx, false);
+                self.present_row(row_idx);
                 return;
             }
 
@@ -358,29 +421,39 @@ impl Controller {
                 return;
             }
 
-            let generation = self.generation;
-            let tx = self.tx.clone();
-            if let Session::Pick(pick) = &mut self.session {
-                pick.jev_started = true;
-                pick.jev_status = JevStatus::Busy;
-                pick.post_process_tasks.push(tokio::spawn(async move {
-                    let res = jev::pick(&jev_cfg, &texts)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Msg::JevDone {
-                        generation,
-                        post_gen,
-                        res,
-                        cand_rows: dedup_rows,
-                        fallback_row,
-                    });
-                }));
-            }
+            self.start_selection(post_gen, dedup_rows, fallback_row, async move {
+                jev::pick(&jev_cfg, &texts).await
+            });
+        }
+    }
+
+    fn start_selection(
+        &mut self,
+        post_gen: u64,
+        cand_rows: Vec<usize>,
+        fallback_row: Option<usize>,
+        decision: impl Future<Output = anyhow::Result<JevPickResult>> + Send + 'static,
+    ) {
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        if let Session::Pick(pick) = &mut self.session {
+            pick.jev_started = true;
+            pick.jev_status = JevStatus::Busy;
+            pick.post_process_tasks.push(tokio::spawn(async move {
+                let res = decision.await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::JevDone {
+                    generation,
+                    post_gen,
+                    res,
+                    cand_rows,
+                    fallback_row,
+                });
+            }));
         }
     }
 
     pub(super) fn on_llm_done(&mut self, post_gen: u64, res: Result<FusionOutcome, String>) {
-        let auto_insert = self.settings().llm.auto_insert;
+        let auto_insert = self.settings().auto_insert();
         let fallback_row = if res.is_err() {
             let (rows, rep) = self.evaluate_pick_consensus(false, 0.92);
             rep.recommended_index.and_then(|i| rows.get(i).copied())
@@ -395,7 +468,8 @@ impl Controller {
                 return;
             }
             // 关键：在修改 `sel_final` 之前判断是否允许自动上屏，尊重用户手动选中的单渠道行！
-            let allow_auto = auto_insert && !pick.user_picked && !pick.history_open;
+            let allow_auto =
+                auto_insert && !pick.user_picked && !pick.history_open && !pick.capture_lost;
             match res {
                 Ok(FusionOutcome::Skipped {
                     text,
@@ -524,7 +598,7 @@ impl Controller {
         };
 
         if let Some(row_idx) = picked_row {
-            self.commit_row(row_idx, false);
+            self.present_row(row_idx);
         } else {
             self.sync_picking_hook();
             self.emit_pick(None);

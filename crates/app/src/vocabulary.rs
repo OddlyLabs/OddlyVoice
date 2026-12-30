@@ -1,5 +1,5 @@
 //! Small, opt-in personal vocabulary. Candidate text and rejected spellings are never persisted.
-use oddly_core::selector::{CandidateScore, SelectionReport};
+use oddly_core::selector::{CandidateScore, SelectionReport, normalize_text};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Reverse, collections::BTreeMap};
 
@@ -173,6 +173,22 @@ impl Vocabulary {
         }
         let base = report.recommended_index?;
         let min_score = report.scores.get(base)?.mbr_score - 0.05;
+        let base_votes = report
+            .model_candidates
+            .iter()
+            .find(|group| group.index == base)
+            .map_or(1, |group| group.votes);
+        // A known spelling can settle a tie. It must not override a larger group.
+        let eligible_groups: Vec<_> = if base_votes > 1 {
+            report
+                .model_candidates
+                .iter()
+                .filter(|group| group.votes >= base_votes)
+                .map(|group| normalize_text(&group.text))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let hits = |index: usize| {
             self.terms
                 .iter()
@@ -184,6 +200,10 @@ impl Vocabulary {
             .scores
             .iter()
             .filter(|s| viable(s) && s.mbr_score >= min_score && s.index != base)
+            .filter(|s| {
+                eligible_groups.is_empty()
+                    || eligible_groups.contains(&normalize_text(texts[s.index]))
+            })
             .map(|s| (hits(s.index), s))
             .filter(|(n, _)| *n > base_hits)
             .max_by(|(a, s), (b, t)| {

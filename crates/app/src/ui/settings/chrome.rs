@@ -2,7 +2,12 @@ use super::*;
 use crate::history::Delivery;
 #[cfg(feature = "screenshots")]
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{Hsla, component::tooltip::Tooltip};
+use gpui_kit::{
+    Hsla,
+    component::{Icon, tooltip::Tooltip},
+};
+
+const MENU_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5h18M3 12h18M3 19h18"/></svg>"#;
 
 struct DockPalette {
     surface: Hsla,
@@ -72,7 +77,7 @@ impl SettingsView {
             .h(ui.s(metrics::TITLEBAR_HEIGHT as f32))
             .flex_shrink_0()
             .pl(ui.s(12.))
-            .gap(ui.s(2.))
+            .gap(ui.s(6.))
             .text_color(ui.subtle())
             .child(
                 ui.icon_button(
@@ -109,7 +114,8 @@ impl SettingsView {
                 .accessibility_label("主菜单")
                 .tooltip("主菜单")
                 .size(ui.s(30.))
-                .child(icon("menu").size(ui.s(18.)))
+                .ml(ui.s(3.))
+                .child(Icon::default().data(MENU_ICON).size(ui.s(16.)))
                 .dropdown_menu(move |menu, w, cx| {
                     let owner = owner.clone();
                     let action = move |name: &'static str,

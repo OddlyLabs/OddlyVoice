@@ -125,21 +125,74 @@ pub struct LlmTestResult {
 /// 校验并自动补全 `/chat/completions`（远程必须 `https://`，本机允许 `http://localhost` / `127.0.0.1` / `[::1]`）
 /// 保留查询参数（如 Azure OpenAI `?api-version=...`），根域名自动补全 `/v1/chat/completions`。
 pub fn normalize_chat_url(raw: &str) -> Result<String> {
+    normalize_api_url(raw, "/chat/completions")
+}
+
+fn normalize_api_url(raw: &str, resource: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("请先填写 LLM API 地址");
     }
     let mut parsed = validate_https_or_loopback_url(trimmed, "LLM API 地址")?;
-    let path = parsed.path().trim_end_matches('/').to_string();
-    let next_path = if path.ends_with("/chat/completions") {
-        path
+    let path = parsed.path().trim_end_matches('/');
+    let next_path = if let Some(base) = path.strip_suffix("/chat/completions") {
+        format!("{base}{resource}")
     } else if path.is_empty() {
-        "/v1/chat/completions".to_string()
+        format!("/v1{resource}")
     } else {
-        format!("{path}/chat/completions")
+        format!("{path}{resource}")
     };
     parsed.set_path(&next_path);
     Ok(parsed.to_string())
+}
+
+/// Read the model IDs exposed by the OpenAI-compatible fusion service.
+pub async fn list_models(cfg: &LlmConfig) -> Result<Vec<String>> {
+    let url = normalize_api_url(&cfg.base_url, "/models")?;
+    let request = shared_https_client()
+        .get(url)
+        .timeout(Duration::from_millis(cfg.timeout_ms.clamp(2000, 30000)));
+    let key = cfg.api_key.trim();
+    let request = if key.is_empty() {
+        request
+    } else {
+        request.bearer_auth(key)
+    };
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| anyhow!("获取模型失败：{}", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        if matches!(status.as_u16(), 401 | 403) {
+            bail!("获取模型失败（HTTP {status}），请检查 API Key 和访问权限");
+        }
+        bail!("获取模型失败（HTTP {status}），请检查服务地址和模型列表接口");
+    }
+    let bytes = crate::util::read_response_bounded(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| anyhow!("无法读取模型列表，响应过大或连接已中断"))?;
+    parse_model_ids(&bytes)
+}
+
+fn parse_model_ids(bytes: &[u8]) -> Result<Vec<String>> {
+    let body: Value = serde_json::from_slice(bytes).map_err(|_| anyhow!("模型列表格式无效"))?;
+    let data = body["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("模型列表格式无效"))?;
+    let mut models: Vec<_> = data
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    if models.is_empty() {
+        bail!("服务未返回可选模型，可手动填写模型名称");
+    }
+    Ok(models)
 }
 
 /// 归一化字符级编辑距离相似度（0.0 ~ 1.0）
@@ -591,6 +644,39 @@ mod tests {
             "http://localhost:11434/v1/chat/completions"
         );
         assert!(normalize_chat_url("http://evil.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn model_list_url_matches_chat_api_base() {
+        for (base, expected) in [
+            ("https://example.com/", "https://example.com/v1/models"),
+            (
+                "http://127.0.0.1:8000/v1/",
+                "http://127.0.0.1:8000/v1/models",
+            ),
+            (
+                "https://example.com/proxy/v2/chat/completions?version=1",
+                "https://example.com/proxy/v2/models?version=1",
+            ),
+        ] {
+            assert_eq!(normalize_api_url(base, "/models").unwrap(), expected);
+        }
+        assert!(normalize_api_url("http://example.com/v1", "/models").is_err());
+        assert!(normalize_api_url("", "/models").is_err());
+    }
+
+    #[test]
+    fn model_list_uses_distinct_ids_and_reports_unusable_responses() {
+        let data = br#"{"data":[{"id":"b"},{"id":"a","name":"Display A"},{"id":"b"},{"id":""},{"id":1},{}]}"#;
+        assert_eq!(parse_model_ids(data).unwrap(), ["a", "b"]);
+        assert!(
+            parse_model_ids(br#"{"data":[]}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("未返回可选模型")
+        );
+        assert!(parse_model_ids(br#"{"models":[]}"#).is_err());
+        assert!(parse_model_ids(b"invalid").is_err());
     }
 
     #[test]

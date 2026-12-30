@@ -303,6 +303,16 @@ impl TransportSpec {
     }
 }
 
+/// 需用户另行选定，才可接收其他渠道文本。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSelection {
+    pub url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
 /// 统一插件清单（`.ovp.json`）
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,6 +343,8 @@ pub struct ProviderManifest {
     #[serde(default)]
     pub config_schema: Vec<ConfigField>,
     pub transport: TransportSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_selection: Option<TextSelection>,
 }
 
 fn default_version() -> String {
@@ -564,7 +576,6 @@ fn canonical_icon_glyph(icon: Option<&str>, fallback: &str) -> &'static str {
 /// 本地多文件 / 文件夹批量导入结果
 #[derive(Clone, Debug, Default)]
 pub struct LocalBatchImportResult {
-    pub installed: Vec<InstalledPlugin>,
     pub pending_review: Vec<PendingPluginImport>,
     pub local_indices: Vec<(String, PluginIndex)>,
     pub errors: Vec<String>,
@@ -623,6 +634,7 @@ pub fn builtin_plugins() -> Vec<InstalledPlugin> {
                         placeholder: "zh-CN / en-US（留空跟随系统默认）".into(),
                         required: false,
                     }],
+                    text_selection: None,
                     transport: TransportSpec::SystemSpeech {
                         language: "{{config.language}}".into(),
                     },
@@ -683,6 +695,7 @@ pub fn builtin_plugins() -> Vec<InstalledPlugin> {
                             required: false,
                         },
                     ],
+                    text_selection: None,
                     transport: TransportSpec::OpenAiHttp {
                         url: "{{config.baseUrl}}".into(),
                         api_key: "{{config.apiKey}}".into(),
@@ -728,6 +741,7 @@ pub fn builtin_plugins() -> Vec<InstalledPlugin> {
                         },
                         language_field(),
                     ],
+                    text_selection: None,
                     transport: TransportSpec::OpenAiHttp {
                         url: "{{config.baseUrl}}".into(),
                         api_key: String::new(),
@@ -781,6 +795,7 @@ pub fn builtin_plugins() -> Vec<InstalledPlugin> {
                         },
                         language_field(),
                     ],
+                    text_selection: None,
                     transport: TransportSpec::WyomingTcp {
                         host: "{{config.host}}".into(),
                         port: "{{config.port}}".into(),
@@ -819,6 +834,7 @@ pub fn builtin_plugins() -> Vec<InstalledPlugin> {
                         placeholder: String::new(),
                         required: false,
                     }],
+                    text_selection: None,
                     transport: TransportSpec::WebSpeech {
                         language: "{{config.language}}".into(),
                     },
@@ -1002,6 +1018,9 @@ pub fn validate_manifest(m: &ProviderManifest) -> Result<()> {
             bail!("浏览器连接仅供内置插件使用")
         }
         _ => {}
+    }
+    if let Some(editor) = &m.text_selection {
+        editor.validate(&m.permissions.domains)?;
     }
     if m.transport.requires_local_exec() && !m.permissions.local_exec {
         bail!("Wyoming Stdio 插件必须在 permissions.localExec 中显式声明为 true");

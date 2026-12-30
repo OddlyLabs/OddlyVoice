@@ -15,6 +15,7 @@ mod http;
 mod manifest;
 mod pool;
 mod registry;
+pub mod selection;
 mod template;
 mod transports;
 
@@ -22,9 +23,9 @@ pub use manifest::{
     ConfigField, ConfigFieldType, HttpBody, InstalledPlugin, LocalBatchImportResult,
     MAX_PLUGIN_ICON_SVG_BYTES, MULTI_PROVIDER_ID, PendingPluginImport, PluginIndex,
     PluginIndexEntry, PluginPermissions, PluginTestResult, ProviderManifest, SmartUrlPayload,
-    TransportSpec, WsAudioMode, builtin_plugins, check_domain_allowed, is_builtin_id,
-    is_loopback_host, lookup_plugin_svg, register_plugin_svg, sha256_hex, validate_fetch_url,
-    validate_icon_svg, validate_id, validate_manifest,
+    TextSelection, TransportSpec, WsAudioMode, builtin_plugins, check_domain_allowed,
+    is_builtin_id, is_loopback_host, lookup_plugin_svg, register_plugin_svg, sha256_hex,
+    validate_fetch_url, validate_icon_svg, validate_id, validate_manifest,
 };
 pub use pool::{evict_plugin_runtime, shutdown_all_plugin_runtimes};
 pub use registry::{
@@ -513,6 +514,7 @@ mod tests {
                     local_exec: false,
                 },
                 config_schema: vec![],
+                text_selection: None,
                 transport: TransportSpec::WyomingTcp {
                     host: "127.0.0.1".into(),
                     port: port.to_string(),
@@ -629,6 +631,7 @@ mod tests {
                     local_exec: false,
                 },
                 config_schema: vec![],
+                text_selection: None,
                 transport: TransportSpec::WsStream {
                     url: format!("ws://127.0.0.1:{port}/v1/listen"),
                     headers: BTreeMap::new(),
@@ -712,6 +715,7 @@ mod tests {
                     local_exec: false,
                 },
                 config_schema: vec![],
+                text_selection: None,
                 transport: TransportSpec::WyomingTcp {
                     host: "127.0.0.1".into(),
                     port: port.to_string(),

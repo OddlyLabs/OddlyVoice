@@ -1,6 +1,6 @@
 // Modified by OddlyLabs in 2026. See THIRD_PARTY_NOTICES.md for upstream provenance.
 //! 应用设置与动态语音插件配置（支持 Windows DPAPI 本地透明密钥加密、原子落盘与退出刷盘）
-use oddly_core::jev::JevConfig;
+use oddly_core::jev::{JevConfig, JevMode};
 use oddly_core::llm::LlmConfig;
 use oddly_core::plugin::{ConfigFieldType, InstalledPlugin, MULTI_PROVIDER_ID, builtin_plugins};
 use oddly_core::util::{now_ms, write_file_atomic};
@@ -365,6 +365,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    // Keep the existing JSON key so upgrades preserve the user's confirmation preference.
+    pub fn auto_insert(&self) -> bool {
+        self.llm.auto_insert && (self.jev.is_active() || self.llm.is_configured())
+    }
+
+    pub fn set_auto_insert(&mut self, enabled: bool) {
+        self.llm.auto_insert = enabled;
+        if enabled && !self.auto_insert() {
+            self.llm.enabled = false;
+            self.jev.mode = JevMode::Local;
+        }
+    }
+
     pub fn punctuation_mode(&self) -> PunctuationMode {
         if self.strip_punctuation {
             PunctuationMode::Strip
@@ -587,6 +600,35 @@ impl Settings {
 
     pub fn provider_config(&self, id: &str) -> BTreeMap<String, String> {
         self.plugin_configs.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn text_editors(
+        &self,
+        plugins: &[InstalledPlugin],
+    ) -> anyhow::Result<Vec<oddly_core::plugin::PluginEngine>> {
+        let [first, second] = &self.jev.editors;
+        anyhow::ensure!(
+            !first.is_empty() && first != second,
+            "请先选择不同的优选插件"
+        );
+        self.jev
+            .editors
+            .iter()
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                let plugin = plugins
+                    .iter()
+                    .find(|p| p.manifest.editor_id().as_ref() == Some(id))
+                    .ok_or_else(|| anyhow::anyhow!("优选插件已移除或地址已变更，请重新选择"))?;
+                if let Some(reason) = self.plugin_unavailable_reason(plugin) {
+                    anyhow::bail!("{}：{reason}", plugin.manifest.name);
+                }
+                Ok(oddly_core::plugin::PluginEngine::new(
+                    plugin.clone(),
+                    self.provider_config(&plugin.manifest.id),
+                ))
+            })
+            .collect()
     }
 
     pub fn channel_ready(&self, id: &str, plugins: &[InstalledPlugin]) -> bool {

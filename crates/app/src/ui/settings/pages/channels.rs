@@ -28,18 +28,22 @@ impl SettingsView {
         } else {
             "添加插件".into()
         };
-        let body = column().pt(ui.s(12.)).gap(ui.s(12.)).child(
-            row()
-                .flex_wrap()
-                .gap(ui.s(8.))
-                .justify_between()
-                .child(title(ui, "已安装插件"))
-                .child(
-                    ui.primary_button("installed-add", add_label)
-                        .child(icon("plus").size(ui.s(14.)))
-                        .on_click(cx.listener(|v, _, _, cx| v.go(AddPlugins, cx))),
-                ),
-        );
+        let body = column()
+            .pt(ui.s(12.))
+            .gap(ui.s(12.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(ui.s(8.))
+                    .justify_between()
+                    .child(title(ui, "已安装插件"))
+                    .child(
+                        ui.primary_button("installed-add", add_label)
+                            .child(icon("plus").size(ui.s(14.)))
+                            .on_click(cx.listener(|v, _, _, cx| v.go(AddPlugins, cx))),
+                    ),
+            )
+            .child(note(ui, "可直接拖入插件清单、文件夹或 ZIP 压缩包。"));
         if hub.plugins.is_empty() {
             return body.child(ui.empty(
                 "puzzle",
@@ -82,6 +86,7 @@ impl SettingsView {
                 &s.channel == pid
             };
             let has_schema = !p.manifest.config_schema.is_empty();
+            let bulk_selected = self.selected_installed_plugins.contains(pid);
             let editing_here = self.editing_plugin.as_ref() == Some(pid);
             let confirming =
                 matches!(&self.confirm, Some(ConfirmAction::UninstallPlugin(id)) if id == pid);
@@ -198,6 +203,31 @@ impl SettingsView {
 
             let content = row()
                 .gap(ui.s(10.))
+                .when(!p.builtin, |r| {
+                    let id = pid.clone();
+                    let owner = cx.weak_entity();
+                    r.child(
+                        gpui_kit::component::checkbox::Checkbox::new(format!(
+                            "plugin-select-{pid}"
+                        ))
+                        .checked(bulk_selected)
+                        .accessibility_label(format!("选择卸载 {}", p.manifest.name))
+                        .on_change(move |checked, _, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                if *checked {
+                                    view.selected_installed_plugins.insert(id.clone());
+                                } else {
+                                    view.selected_installed_plugins.remove(&id);
+                                }
+                                if matches!(view.confirm, Some(ConfirmAction::UninstallPlugins(_)))
+                                {
+                                    view.confirm = None;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                    )
+                })
                 .child(render_provider_icon(ui, &p.manifest.icon_key(), 28.))
                 .child(name_and_status);
             let line = if compact {
@@ -284,6 +314,90 @@ impl SettingsView {
         body.child(list)
     }
 
+    pub(in crate::ui::settings) fn batch_uninstall_controls(
+        &self,
+        ui: QTheme,
+        hub: &AppHub,
+        cx: &Context<Self>,
+    ) -> Div {
+        let footer = row()
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap(ui.s(8.))
+            .items_center()
+            .px(ui.s(16.))
+            .py(ui.s(8.))
+            .border_t_1()
+            .border_color(ui.border());
+        if let Some(ConfirmAction::UninstallPlugins(items)) = &self.confirm {
+            let captured = items.clone();
+            return footer
+                .bg(ui.role("warning-bg"))
+                .child(note(
+                    ui,
+                    format!("将删除这 {} 个插件及其配置。", items.len()),
+                ))
+                .child(div().flex_1())
+                .child(
+                    ui.button("uninstall-batch-cancel", Variant::Ghost, Size::Small)
+                        .child("取消")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.confirm = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    ui.button("uninstall-batch-confirm", Variant::Danger, Size::Small)
+                        .child(format!("确认卸载 {} 个", items.len()))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let (failed_ids, errors) = view.hub.update(cx, |hub, cx| {
+                                captured
+                                    .iter()
+                                    .filter_map(|(id, name)| {
+                                        hub.uninstall_plugin(id, cx)
+                                            .err()
+                                            .map(|error| (id.clone(), format!("{name}：{error}")))
+                                    })
+                                    .unzip::<_, _, BTreeSet<_>, Vec<_>>()
+                            });
+                            let success = captured.len() - errors.len();
+                            view.selected_installed_plugins = failed_ids;
+                            view.confirm = None;
+                            view.toast(
+                                if errors.is_empty() {
+                                    format!("已卸载 {success} 个插件")
+                                } else {
+                                    format!(
+                                        "已卸载 {success} 个，失败 {} 个：{}",
+                                        errors.len(),
+                                        errors.join("；")
+                                    )
+                                },
+                                cx,
+                            );
+                        })),
+                );
+        }
+        let selected = hub
+            .plugins
+            .iter()
+            .filter(|p| !p.builtin && self.selected_installed_plugins.contains(&p.manifest.id))
+            .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+            .collect::<Vec<_>>();
+        footer
+            .child(note(ui, format!("已选 {} 个插件", selected.len())))
+            .child(div().flex_1())
+            .child(
+                ui.button("uninstall-selected", Variant::Danger, Size::Small)
+                    .child("卸载已选")
+                    .disabled(selected.is_empty())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.confirm = Some(ConfirmAction::UninstallPlugins(selected.clone()));
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn plugin_config_drawer(
         &self,
         ui: QTheme,
@@ -347,6 +461,10 @@ impl SettingsView {
             );
         }
         if is_system_speech {
+            #[cfg(windows)]
+            {
+                box_col = box_col.child(note(ui, "使用 Windows SAPI 5 离线听写。请在「已安装语言」中选择与口述一致的语音包。专有名词和中英混说容易误识别，可搭配其他渠道对照。"));
+            }
             let current_lang = self
                 .plugin_field_inputs
                 .get("language")

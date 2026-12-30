@@ -11,15 +11,20 @@ $marker = [IO.Path]::ChangeExtension($cur, 'ready-' + $token)
 
 $old = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
 if ($old -and -not $old.WaitForExit(30000)) { exit 1 }
-if (Test-Path -LiteralPath $bak) { exit 1 }
 
+$replacementAttempted = $false
 try {
     [IO.File]::Copy($new, $sib, $false)
     if ((Get-FileHash -LiteralPath $sib -Algorithm SHA256).Hash -ne $env:OV_SHA256) {
         throw 'Staged update checksum mismatch'
     }
+    if (Test-Path -LiteralPath $bak) {
+        # Keep the prior backup separate from the rollback for this replacement.
+        [IO.File]::Move($bak, ($bak + '.previous-' + $token))
+    }
     for ($attempt = 1; ; $attempt++) {
         try {
+            $replacementAttempted = $true
             [IO.File]::Replace($sib, $cur, $bak)
             break
         } catch {
@@ -29,7 +34,7 @@ try {
     }
 } catch {
     Remove-Item -LiteralPath $sib -Force -ErrorAction SilentlyContinue
-    if ((Test-Path -LiteralPath $cur) -and -not (Test-Path -LiteralPath $bak)) {
+    if ((Test-Path -LiteralPath $cur) -and (-not $replacementAttempted -or -not (Test-Path -LiteralPath $bak))) {
         Start-Process -FilePath $cur -WorkingDirectory $dir -WindowStyle Hidden
     }
     exit 1

@@ -673,7 +673,7 @@ impl SettingsView {
             ))
             .child(setting(
                 ui,
-                "自动择优并填入",
+                "多渠道自动上屏",
                 auto_insert_hint(s),
                 ui.button("pick-intelligence", Variant::Outline, Size::Medium)
                     .child("智能定稿")
@@ -713,17 +713,9 @@ impl SettingsView {
 }
 
 fn auto_insert_hint(s: &Settings) -> &'static str {
-    if s.llm.is_configured() {
-        if s.llm.auto_insert {
-            "当前使用 LLM 融合，定稿后直接填入输入框。"
-        } else {
-            "当前使用 LLM 融合，需手动确认。可在智能定稿中开启「自动写入」。"
-        }
-    } else if s.jev.is_active() {
-        "已开启。择优后直接填入输入框，把握不足时展开候选列表。"
-    } else if s.jev.mode != oddly_core::jev::JevMode::Off {
-        "请在智能定稿中完成优选服务配置，或改用本地定稿。"
+    if s.auto_insert() {
+        "已开启。定稿后直接填入输入框，把握不足时展开候选列表。"
     } else {
-        "当前需手选。可在智能定稿中开启本地定稿，自动填入有把握的结果。"
+        "当前需手动确认。在智能定稿中打开「自动上屏」即可自动填入。"
     }
 }

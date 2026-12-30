@@ -1,4 +1,4 @@
-use super::{note, section, setting, title};
+use super::{note, section, setting};
 use crate::timing::{LIMIT, METRICS, Summary};
 use crate::ui::settings::*;
 #[cfg(feature = "screenshots")]
@@ -10,13 +10,44 @@ impl SettingsView {
         &self,
         ui: QTheme,
         hub: &AppHub,
+        content_w: f32,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let s = &hub.snapshot_settings;
-        let repo = REPO_URL.trim_end_matches('/').to_string();
-        let repo_open = repo.clone();
-        let repo_copy = repo.clone();
+        column()
+            .pt(ui.s(14.))
+            .child(self.update_card(ui, hub, content_w < f32::from(ui.s(480.)), cx))
+            .child(section(ui, "自动更新").mt(ui.s(24.)))
+            .child(self.switch(
+                ui,
+                "自动检查更新",
+                "启动时及每 6 小时在后台检查新版本。",
+                s.auto_check_update,
+                |s, on| s.auto_check_update = on,
+            ))
+            .child(self.switch(
+                ui,
+                "自动下载更新",
+                "发现新版本后在后台下载，下载完成后可重启更新。",
+                s.auto_download_update,
+                |s, on| s.auto_download_update = on,
+            ))
+            .child(self.about_details(ui, w, cx))
+            .child(section(ui, "诊断").mt(ui.s(24.)))
+            .child(setting(
+                ui,
+                "本地诊断日志",
+                "仅记录版本、时间、故障类型和崩溃源码位置，不记录录音、识别文字或异常载荷。",
+                ui.button("open-diagnostics", Variant::Outline, Size::Small)
+                    .child("打开日志目录")
+                    .on_click(|_, _, _| crate::diagnostics::open_logs()),
+            ))
+            .child(self.timing_card(ui, hub, cx))
+    }
+
+    fn about_details(&self, ui: QTheme, w: &Window, cx: &Context<Self>) -> Div {
+        let repo = REPO_URL.trim_end_matches('/');
         let releases_url = format!("{repo}/releases");
         let issues_url = format!("{repo}/issues");
         let (logo_src, logo_px) = crate::assets::brand_logo(
@@ -26,155 +57,64 @@ impl SettingsView {
                 crate::assets::LogoVariant::FullLight
             },
             self.logo_frame,
-            f32::from(ui.s(54.)),
+            f32::from(ui.s(36.)),
             w,
             cx,
         );
-
-        let hero = ui.card().p(ui.s(18.)).child(
-            row()
-                .gap(ui.s(16.))
-                .child(
-                    div()
-                        .size(px(logo_px))
-                        .rounded(px(logo_px * 0.225))
-                        .flex_shrink_0()
-                        .shadow(ui.shadows("shadow-forge-card").unwrap())
-                        .child(img(logo_src).size(px(logo_px))),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(ui.s(5.))
-                        .child(
-                            row()
-                                .gap(ui.s(8.))
-                                .child(
-                                    div()
-                                        .text_size(ui.fs(18.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("OddlyVoice"),
-                                )
-                                .child(ui.badge(
-                                    format!("v{}", updater::current_version()),
-                                    Tone::Success,
-                                ))
-                                .child(ui.badge("Windows 单文件绿色版", Tone::Neutral))
-                                .child(ui.badge("MIT 开源协议", Tone::Info)),
-                        )
-                        .child(note(
-                            ui,
-                            "轻量、低延迟的开源桌面语音听写工作台。全面采用 OpenAI Audio API、流式 WebSocket 与 Wyoming 开源语音标准，支持多插件并行与按住悬停松手即选。",
-                        )),
-                ),
-        );
-
-        let repo_card = ui
-            .card()
-            .p(ui.s(16.))
-            .gap(ui.s(12.))
+        column()
+            .gap(ui.s(10.))
+            .child(section(ui, "关于 OddlyVoice").mt(ui.s(24.)))
             .child(
                 row()
                     .gap(ui.s(12.))
                     .child(
-                        row()
-                            .justify_center()
-                            .size(ui.s(36.))
-                            .rounded(ui.s(9.))
-                            .bg(ui.role("primary-bg"))
-                            .text_color(ui.primary())
-                            .child(icon("git-branch").size(ui.s(18.))),
+                        div()
+                            .size(px(logo_px))
+                            .rounded(px(logo_px * 0.225))
+                            .flex_shrink_0()
+                            .child(img(logo_src).size(px(logo_px))),
                     )
                     .child(
                         column()
-                            .flex_1()
                             .min_w_0()
-                            .gap(ui.s(2.))
-                            .child(div().font_weight(FontWeight::MEDIUM).child("开源仓库"))
-                            .child(note(ui, repo.clone()).truncate()),
-                    )
-                    .child(
-                        ui.icon_button("about-copy-repo", "copy", "复制仓库地址")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.copy(repo_copy.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        ui.primary_button("about-open-repo", "访问仓库")
-                            .child(icon("external-link").size(ui.s(13.)))
-                            .on_click(move |_, _, _| pf::open_url(&repo_open)),
+                            .child("开源桌面语音听写工作台")
+                            .child(note(ui, "MIT 开源协议")),
                     ),
             )
             .child(
                 row()
-                    .gap(ui.s(8.))
+                    .gap(ui.s(6.))
+                    .flex_wrap()
+                    .child(
+                        ui.button("about-open-repo", Variant::Outline, Size::Small)
+                            .child("开源仓库")
+                            .child(icon("external-link").size(ui.s(13.)))
+                            .on_click(move |_, _, _| pf::open_url(repo)),
+                    )
+                    .child(
+                        ui.icon_button("about-copy-repo", "copy", "复制仓库地址")
+                            .on_click(cx.listener(move |v, _, _, cx| v.copy(repo.into(), cx))),
+                    )
                     .child(
                         ui.button("about-releases", Variant::Outline, Size::Small)
-                            .child(icon("rocket").size(ui.s(13.)))
-                            .child("发布日志 (Releases)")
+                            .child("发布日志")
                             .on_click(move |_, _, _| pf::open_url(&releases_url)),
                     )
                     .child(
                         ui.button("about-issues", Variant::Outline, Size::Small)
-                            .child(icon("message-circle").size(ui.s(13.)))
-                            .child("问题反馈 (Issues)")
+                            .child("问题反馈")
                             .on_click(move |_, _, _| pf::open_url(&issues_url)),
                     )
                     .child(
-                        ui.button("about-plugins", Variant::Ghost, Size::Small)
-                            .child(icon("puzzle").size(ui.s(13.)))
+                        ui.button("about-plugins", Variant::Outline, Size::Small)
                             .child("管理语音插件")
                             .on_click(cx.listener(|v, _, _, cx| v.go(InstalledPlugins, cx))),
                     ),
-            );
-
-        column()
-            .gap(ui.s(12.))
-            .pt(ui.s(14.))
-            .child(title(ui, "关于"))
-            .child(hero)
-            .child(self.timing_card(ui, hub, cx))
-            .child(section(ui, "开源与链接"))
-            .child(repo_card)
-            .child(setting(
-                ui, "本地诊断日志", "仅记录版本、时间、故障类型和崩溃源码位置，不记录录音、识别文字或异常载荷。",
-                ui.button("open-diagnostics", Variant::Outline, Size::Small)
-                    .child("打开日志目录").on_click(|_, _, _| crate::diagnostics::open_logs()),
-            ))
-            .child(section(ui, "版本与更新"))
-            .child(self.update_card(ui, hub, cx))
-            .child(self.switch(
-                ui,
-                "自动检查更新",
-                "启动时及每 6 小时静默检查 GitHub Releases 是否有新版本。",
-                s.auto_check_update,
-                |s, on| s.auto_check_update = on,
-            ))
-            .child(self.switch(
-                ui,
-                "自动下载更新",
-                "发现新版本后在后台静默下载单文件 .exe，就绪后可一键重启应用。",
-                s.auto_download_update,
-                |s, on| s.auto_download_update = on,
-            ))
-            .child(section(ui, "中立与合规声明"))
-            .child(
-                ui.card().p(ui.s(14.)).child(
-                    row()
-                        .items_start()
-                        .gap(ui.s(10.))
-                        .child(
-                            icon("shield-check")
-                                .size(ui.s(16.))
-                                .text_color(ui.role("success")),
-                        )
-                        .child(note(
-                            ui,
-                            "OddlyVoice 是一款纯中立的开源语音输入前端与开放标准协议宿主（OpenAI Audio API / 流式 WebSocket / Wyoming Protocol），源码及发行包不含任何第三方私有密钥或未授权接口。所有外部语音插件均由用户自主导入并受域名白名单保护，相关接口调用责任由用户与对应服务条款界定。",
-                        )),
-                ),
             )
+            .child(note(
+                ui,
+                "支持 OpenAI Audio API、流式 WebSocket 和 Wyoming。源码及发行包不含第三方私有密钥或未授权接口。外部语音插件由用户导入，受域名白名单保护，使用须遵循相应服务条款。",
+            ))
     }
 
     fn timing_card(&self, ui: QTheme, hub: &AppHub, cx: &Context<Self>) -> Div {
@@ -263,16 +203,16 @@ impl SettingsView {
         body.child(note(ui, "P50 为中位数。P95 和 P99 分别在 20 和 100 个有效样本后显示。交付完成以应用收到成功结果为准，目标窗口显示可能稍晚。"))
     }
 
-    fn update_card(&self, ui: QTheme, hub: &AppHub, cx: &Context<Self>) -> Div {
+    fn update_card(&self, ui: QTheme, hub: &AppHub, compact: bool, cx: &Context<Self>) -> Div {
         let cur = updater::current_version();
         let elapsed = hub.anim_start.elapsed().as_secs_f32();
         let reduce = cx.reduce_motion();
         let (badge_txt, badge_tone, detail, action_el) = match &hub.update_state {
             UpdateState::Idle => (
-                format!("当前 v{cur}"),
+                String::new(),
                 Tone::Neutral,
-                "本页展示单文件便携版更新。每个渠道资产均由内置 Ed25519 公钥验证。更新会先确认听写、草稿和设置已妥善保存，再后台安全替换并检查启动状态。".to_string(),
-                ui.button("check-update", Variant::Outline, Size::Medium)
+                "Windows 便携版".to_string(),
+                ui.button("check-update", Variant::Primary, Size::Medium)
                     .child(icon("refresh").size(ui.s(14.)))
                     .child("检查更新")
                     .on_click(cx.listener(|v, _, _, cx| v.hub.read(cx).check_for_updates(true)))
@@ -282,7 +222,7 @@ impl SettingsView {
                 "检查中".to_string(),
                 Tone::Info,
                 "正在连接更新服务器获取最新版本信息…".to_string(),
-                ui.button("check-update", Variant::Outline, Size::Medium)
+                ui.button("check-update", Variant::Primary, Size::Medium)
                     .disabled(true)
                     .child(motion::qoder_loader_comet(
                         ui.primary(),
@@ -294,10 +234,10 @@ impl SettingsView {
                     .into_any_element(),
             ),
             UpdateState::UpToDate => (
-                format!("已是最新 v{cur}"),
+                "已是最新版本".to_string(),
                 Tone::Success,
-                "当前运行的已是最新版本。".to_string(),
-                ui.button("check-update", Variant::Outline, Size::Medium)
+                "Windows 便携版".to_string(),
+                ui.button("check-update", Variant::Primary, Size::Medium)
                     .child(icon("refresh").size(ui.s(14.)))
                     .child("重新检查")
                     .on_click(cx.listener(|v, _, _, cx| v.hub.read(cx).check_for_updates(true)))
@@ -339,7 +279,8 @@ impl SettingsView {
                     Tone::Info,
                     desc,
                     div()
-                        .w(ui.s(148.))
+                        .when(compact, |el| el.w_full())
+                        .when(!compact, |el| el.w(ui.s(148.)))
                         .child(ui.progress("update-progress", "更新下载进度", progress * 100.))
                         .into_any_element(),
                 )
@@ -373,43 +314,59 @@ impl SettingsView {
                 "更新未完成".to_string(),
                 Tone::Danger,
                 err.clone(),
-                ui.button("check-update", Variant::Outline, Size::Medium)
+                ui.button("check-update", Variant::Primary, Size::Medium)
                     .child(icon("refresh").size(ui.s(14.)))
                     .child("重试")
                     .on_click(cx.listener(|v, _, _, cx| v.hub.read(cx).check_for_updates(true)))
                     .into_any_element(),
             ),
         };
+        let summary = column()
+            .flex_1()
+            .min_w_0()
+            .gap(ui.s(4.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(ui.s(8.))
+                    .child(
+                        div()
+                            .text_size(ui.fs(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("当前版本 v{cur}")),
+                    )
+                    .when(!badge_txt.is_empty(), |el| {
+                        el.child(ui.badge(badge_txt, badge_tone))
+                    }),
+            )
+            .child(note(ui, detail));
         ui.card().p(ui.s(16.)).child(
-            row()
-                .gap(ui.s(14.))
-                .child(
-                    row()
-                        .justify_center()
-                        .size(ui.s(36.))
-                        .rounded(ui.s(9.))
-                        .bg(ui.role("primary-bg"))
-                        .text_color(ui.primary())
-                        .child(icon("rocket").size(ui.s(18.))),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(ui.s(4.))
-                        .child(
-                            row()
-                                .gap(ui.s(8.))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child("OddlyVoice 更新"),
-                                )
-                                .child(ui.badge(badge_txt, badge_tone)),
-                        )
-                        .child(note(ui, detail)),
-                )
-                .child(action_el),
+            (if compact {
+                column().items_start()
+            } else {
+                row()
+            })
+            .gap(ui.s(12.))
+            .child(
+                row()
+                    .when(compact, |el| el.w_full())
+                    .when(!compact, |el| el.flex_1())
+                    .min_w_0()
+                    .gap(ui.s(12.))
+                    .items_start()
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(ui.s(38.))
+                            .flex_shrink_0()
+                            .rounded(ui.s(10.))
+                            .bg(ui.role("primary-bg"))
+                            .text_color(ui.primary())
+                            .child(icon("refresh").size(ui.s(18.))),
+                    )
+                    .child(summary),
+            )
+            .child(action_el),
         )
     }
 }

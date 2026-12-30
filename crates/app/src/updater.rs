@@ -996,9 +996,6 @@ fn spawn_windows_self_replace(
 
     let pid = std::process::id().to_string();
     let backup = backup_path(current_exe);
-    if backup.try_exists()? {
-        bail!("检测到上次更新的备份，请先检查并移走 {}", backup.display());
-    }
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -1024,6 +1021,7 @@ fn spawn_windows_self_replace(
         .env("OV_NEW", staged_exe)
         .env("OV_BAK", backup)
         .env("OV_SHA256", expected_sha)
+        .env_remove("OV_READY_TOKEN")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .context("启动后台自更新进程失败")?;

@@ -17,6 +17,8 @@ use crate::settings::{
     find_plugin, provider_icon, provider_needs_login, provider_title,
 };
 use crate::updater::{self, UpdateState};
+#[cfg(feature = "screenshots")]
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     App, Div, Entity, FocusHandle, FontWeight, Hsla, ScrollAnchor, ScrollHandle, Subscription,
     Window, WindowControlArea,
@@ -46,6 +48,10 @@ const CONTENT_DOCK_CLEARANCE: f32 = 60.;
 const SETTINGS_CONTENT_MAX_W: f32 = 820.;
 const WORKBENCH_CONTENT_MAX_W: f32 = 884.;
 const EXPANDED_WIDTH: f32 = 940.;
+#[cfg(feature = "screenshots")]
+pub(crate) const ABOUT_SCROLL_ID: (&str, usize) = ("panel-scroll", About as usize);
+#[cfg(feature = "screenshots")]
+pub(crate) const INSTALLED_SCROLL_ID: (&str, usize) = ("panel-scroll", InstalledPlugins as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(super) enum HistoryFilter {
@@ -61,6 +67,7 @@ pub(super) enum ConfirmAction {
     ClearHistory,
     ClearVocabulary,
     UninstallPlugin(String),
+    UninstallPlugins(Vec<(String, String)>),
 }
 
 struct Sidebar {
@@ -120,7 +127,7 @@ pub struct SettingsView {
     revealed_source: Option<String>,
     system_speech_langs: Vec<oddly_core::system_speech::SystemSpeechLanguage>,
     selected_index_plugins: BTreeMap<String, BTreeSet<String>>,
-    approve_local_exec: bool,
+    selected_installed_plugins: BTreeSet<String>,
     show_import_json: bool,
     pending_import_key: Option<(String, String)>,
     fields: Fields,
@@ -308,14 +315,22 @@ impl SettingsView {
                     }
                 }
                 HubChanged::Plugins => {
-                    // 安全关键：按 (manifest.id, sha256) 跟踪待审插件；只要切换到队列中下一个不同插件就立即重置高权限审批开关
+                    let existing: BTreeSet<_> = hub
+                        .read(cx)
+                        .plugins
+                        .iter()
+                        .filter(|plugin| !plugin.builtin)
+                        .map(|plugin| plugin.manifest.id.clone())
+                        .collect();
+                    this.selected_installed_plugins
+                        .retain(|id| existing.contains(id));
+                    // 按插件 ID 和清单哈希区分不同的安装预览。
                     let next_key = hub
                         .read(cx)
                         .pending_import
                         .as_ref()
                         .map(|p| (p.manifest.id.clone(), p.sha256.clone()));
                     if next_key != this.pending_import_key {
-                        this.approve_local_exec = false;
                         this.show_import_json = false;
                         if next_key.is_some() {
                             this.review_anim_start = std::time::Instant::now();
@@ -401,7 +416,7 @@ impl SettingsView {
             revealed_source: None,
             system_speech_langs: Vec::new(),
             selected_index_plugins: BTreeMap::new(),
-            approve_local_exec: false,
+            selected_installed_plugins: BTreeSet::new(),
             show_import_json: false,
             pending_import_key: initial_pending_key,
             fields,
@@ -779,6 +794,15 @@ impl SettingsView {
         }
     }
 
+    fn drop_plugin_paths(&mut self, paths: &gpui_kit::ExternalPaths, cx: &mut Context<Self>) {
+        if paths.paths().is_empty() {
+            return;
+        }
+        self.go(AddPlugins, cx);
+        let paths = paths.paths().to_vec();
+        self.begin_plugin_import(cx, |hub, cx| hub.import_local_paths(paths, cx));
+    }
+
     fn reset_import_scroll(&mut self) {
         self.revealed_source = None;
         self.import_scroll.set_offset(point(px(0.), px(0.)));
@@ -1135,7 +1159,7 @@ impl SettingsView {
             Appearance => self.appearance(ui, hub, cx),
             Intelligence => self.intelligence(ui, hub, cx),
             Vocabulary => self.vocabulary(ui, hub, cx),
-            About => self.about(ui, hub, w, cx),
+            About => self.about(ui, hub, content_w, w, cx),
             Help => self.help(ui, hub, cx),
         };
         let reduce = cx.reduce_motion();
@@ -1167,6 +1191,9 @@ impl SettingsView {
                 reduce,
             )
         });
+        let panel_scroll = column().id(("panel-scroll", page as usize));
+        #[cfg(feature = "screenshots")]
+        let panel_scroll = panel_scroll.test_support();
         ui.panel()
             .relative()
             .rounded(ui.s(14.))
@@ -1184,8 +1211,7 @@ impl SettingsView {
                 p.child(self.settings_toolbar(ui, cx))
             })
             .child(
-                column()
-                    .id(("panel-scroll", page as usize))
+                panel_scroll
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1194,6 +1220,15 @@ impl SettingsView {
                     })
                     .when(page == AddPlugins, |panel| {
                         panel.track_scroll(&self.import_scroll)
+                    })
+                    .when(page.space() == Some(Space::Engines), |panel| {
+                        panel
+                            .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+                                style.bg(ui.role("primary-bg"))
+                            })
+                            .on_drop(cx.listener(|view, paths: &gpui_kit::ExternalPaths, _, cx| {
+                                view.drop_plugin_paths(paths, cx);
+                            }))
                     })
                     .items_center()
                     .child(
@@ -1207,6 +1242,10 @@ impl SettingsView {
                             .opacity(0.4 + 0.6 * page_ease)
                             .flex_shrink_0(),
                     ),
+            )
+            .when(
+                page == InstalledPlugins && !self.selected_installed_plugins.is_empty(),
+                |p| p.child(self.batch_uninstall_controls(ui, hub, cx)),
             )
             .when_some(self.notice.clone(), |p, text| {
                 p.child(

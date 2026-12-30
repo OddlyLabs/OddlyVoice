@@ -656,13 +656,17 @@ pub fn evaluate(cfg: &SelectorConfig, candidates: &[Candidate]) -> SelectionRepo
         }
     }
 
-    // 计算全局推荐下标（最高 MBR 得分；同一归一化组内统一采用组代表，避免选中缺标点版本）
+    // 计算全局推荐下标。先尊重归一化文本组的票数，再用 MBR 和质量挑代表，
+    // 避免单条较长候选凭轻微相似度优势压过多个渠道的相同结果。
     let mut ranked_groups: Vec<usize> = (0..groups.len()).collect();
     ranked_groups.sort_by(|&ga, &gb| {
         let (ra, ma, sa) = &groups[ga];
         let (rb, mb, sb) = &groups[gb];
-        sb.total_cmp(sa)
+        let invalid = |rep: usize| rep_info[rep].0 || is_outlier[rep];
+        invalid(*ra)
+            .cmp(&invalid(*rb))
             .then_with(|| mb.cmp(ma))
+            .then_with(|| sb.total_cmp(sa))
             .then_with(|| qualities[*rb].total_cmp(&qualities[*ra]))
             .then_with(|| ra.cmp(rb))
     });
@@ -883,6 +887,34 @@ mod tests {
         }
         assert_eq!(rep.model_candidates.len(), 1);
         assert_eq!(rep.model_candidates[0].votes, 3);
+    }
+
+    #[test]
+    fn repeated_exact_consensus_is_recommended_over_single_similar_long_candidate() {
+        let majority = "测试现在本地处理效果怎么样？";
+        let rows = [
+            cand("a", "讯飞", majority),
+            cand("b", "微信", majority),
+            cand("c", "千问", "测试现在本地处理效果怎么样"),
+            cand("d", "百度", "Sorcerersness本地处理效果"),
+            cand("e", "系统语音", "梁"),
+            cand("f", "豆包", "测试一下 NAS 本地处理效果怎么样？"),
+        ];
+        let report = evaluate(&SelectorConfig::default(), &rows);
+        assert_eq!(rows[report.recommended_index.unwrap()].text, majority);
+    }
+
+    #[test]
+    fn repeated_hallucination_does_not_win_the_manual_recommendation_by_votes() {
+        let repetition = "语音语音语音语音语音语音语音语音语音语音";
+        let rows = [
+            cand("a", "甲", repetition),
+            cand("b", "乙", repetition),
+            cand("c", "丙", "请检查语音设置"),
+        ];
+        let report = evaluate(&SelectorConfig::default(), &rows);
+        assert!(report.scores[0].is_repetition && report.scores[1].is_repetition);
+        assert_eq!(report.recommended_index, Some(2));
     }
 
     #[test]
