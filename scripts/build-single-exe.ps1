@@ -161,7 +161,17 @@ try {
     $portableMb = [math]::Round($size / 1MB, 2)
     $releaseUrlBase = "$baseUrl/v$version"
     $mdLines = [System.Collections.Generic.List[string]]::new()
-    if ($version -eq '0.1.11') {
+    if ($version -eq '0.1.12') {
+        $mdLines.Add("## v0.1.12 更新说明")
+        $mdLines.Add("")
+        $mdLines.Add("- 统一设置页和关于窗口的样式，改善窄窗口下的历史记录布局，帮助页可直接跳转到相关设置。")
+        $mdLines.Add("- 渠道对比会显示录音、处理和失败状态，标出定稿改动，并在至少两路有有效耗时时标记最快结果。")
+        $mdLines.Add("- 听写历史新增活动图，每日成功上屏条数仅保存在本机，可停用记录或清空数据。")
+        $mdLines.Add("- LLM 融合定稿可设置等待来源数，失败后可重试，并可为主模型不存在的情况配置备用模型。")
+        $mdLines.Add("")
+        $mdLines.Add("**从 v0.1.8 或更早版本升级**的用户请手动安装新版或替换便携版。v0.1.9 起更新清单使用新的签名密钥。")
+        $mdLines.Add("")
+    } elseif ($version -eq '0.1.11') {
         $mdLines.Add("## v0.1.11 更新说明")
         $mdLines.Add("")
         $mdLines.Add("- LLM 融合定稿支持获取、搜索并选择模型，可继续手动填写模型名称。")
