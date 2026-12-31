@@ -358,7 +358,7 @@ impl Default for Settings {
             history_limit: 20,
             vocabulary: crate::vocabulary::Vocabulary::default(),
             strip_punctuation: false,
-            smart_punctuation: false,
+            smart_punctuation: true,
             force_paste_without_target: false,
         }
     }
@@ -700,6 +700,8 @@ impl Settings {
         self.lower_system_volume_percent = self.lower_system_volume_percent.clamp(20, 100);
         self.history_limit = self.history_limit.clamp(1, 100);
         self.vocabulary.sanitize();
+        // 旧配置可能只保存了「去除标点」，加载后保持两种模式互斥。
+        self.set_punctuation_mode(self.punctuation_mode());
         self.llm.timeout_ms = self.llm.timeout_ms.clamp(2000, 30000);
         self.llm.similarity_threshold = if self.llm.similarity_threshold.is_finite() {
             self.llm.similarity_threshold.clamp(0.80, 1.0)
@@ -707,6 +709,11 @@ impl Settings {
             0.92
         };
         self.llm.min_agree_channels = self.llm.min_agree_channels.clamp(2, 3);
+        if self.llm.wait_for_all || self.llm.wait_sources < 2 {
+            self.llm.wait_sources = 0;
+        } else {
+            self.llm.wait_sources = self.llm.wait_sources.min(10);
+        }
         self.jev.selection_wait_ms = self.jev.selection_wait_ms.clamp(500, 5000);
         self.jev.similarity_threshold = if self.jev.similarity_threshold.is_finite() {
             self.jev.similarity_threshold.clamp(0.80, 1.0)
@@ -868,12 +875,16 @@ mod tests {
 
     #[test]
     fn punctuation_modes_preserve_legacy_preferences_and_round_trip() {
-        let mut s: Settings = serde_json::from_str(r#"{"stripPunctuation":true}"#).unwrap();
-        assert_eq!(s.punctuation_mode(), PunctuationMode::Strip);
         assert_eq!(
             Settings::default().punctuation_mode(),
-            PunctuationMode::Preserve
+            PunctuationMode::Smart
         );
+        let legacy: Settings = serde_json::from_str(r#"{"stripPunctuation":false}"#).unwrap();
+        assert_eq!(legacy.punctuation_mode(), PunctuationMode::Smart);
+        let mut s: Settings = serde_json::from_str(r#"{"stripPunctuation":true}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.punctuation_mode(), PunctuationMode::Strip);
+        assert!(!s.smart_punctuation);
         for mode in [
             PunctuationMode::Smart,
             PunctuationMode::Strip,

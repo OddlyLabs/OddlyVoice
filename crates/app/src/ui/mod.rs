@@ -6,11 +6,11 @@ pub mod settings;
 pub mod waveform;
 
 use crate::controller::{CompareModel, HudModel, Msg, PickModel, UiEvent};
-use crate::history::HistorySnapshot;
 use crate::hotkey::Shared as HotShared;
 use crate::settings::{Settings, ThemeFamily};
 use crate::tray::{TrayAction, TrayHandle};
 use crate::updater::{self, UpdateState};
+use crate::{activity::SentActivity, history::HistorySnapshot};
 use gpui_kit::{
     App, Context, EventEmitter, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div,
     px, svg,
@@ -95,6 +95,7 @@ pub struct AppHub {
     pub pick: PickModel,
     pub compare: CompareModel,
     pub history: HistorySnapshot,
+    pub sent_activity: SentActivity,
     pub microphones: Vec<String>,
     pub meter_error: Option<String>,
     pub update_state: UpdateState,
@@ -170,6 +171,7 @@ impl AppHub {
             pick: PickModel::default(),
             compare: CompareModel::default(),
             history: HistorySnapshot::default(),
+            sent_activity: SentActivity::default(),
             microphones: Vec::new(),
             meter_error: None,
             update_state: updater::status(),
@@ -1196,6 +1198,10 @@ impl AppHub {
             }
             UiEvent::History(items) => {
                 self.history = items;
+                cx.emit(HubChanged::History);
+            }
+            UiEvent::SentActivity(activity) => {
+                self.sent_activity = activity;
                 cx.emit(HubChanged::History);
             }
             UiEvent::Microphones(mics) => {

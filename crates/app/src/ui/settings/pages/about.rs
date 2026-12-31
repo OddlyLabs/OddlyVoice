@@ -1,4 +1,4 @@
-use super::{note, section, setting};
+use super::{note, section, setting, settings_divider, settings_group};
 use crate::timing::{LIMIT, METRICS, Summary};
 use crate::ui::settings::*;
 #[cfg(feature = "screenshots")]
@@ -17,31 +17,40 @@ impl SettingsView {
         let s = &hub.snapshot_settings;
         column()
             .pt(ui.s(14.))
+            .gap(ui.s(10.))
             .child(self.update_card(ui, hub, content_w < f32::from(ui.s(480.)), cx))
-            .child(section(ui, "自动更新").mt(ui.s(24.)))
-            .child(self.switch(
+            .child(section(ui, "自动更新").mt(ui.s(14.)))
+            .child(settings_group(
                 ui,
-                "自动检查更新",
-                "启动时及每 6 小时在后台检查新版本。",
-                s.auto_check_update,
-                |s, on| s.auto_check_update = on,
-            ))
-            .child(self.switch(
-                ui,
-                "自动下载更新",
-                "发现新版本后在后台下载，下载完成后可重启更新。",
-                s.auto_download_update,
-                |s, on| s.auto_download_update = on,
+                [
+                    self.switch(
+                        ui,
+                        "自动检查更新",
+                        "启动时及每 6 小时在后台检查新版本。",
+                        s.auto_check_update,
+                        |s, on| s.auto_check_update = on,
+                    ),
+                    self.switch(
+                        ui,
+                        "自动下载更新",
+                        "发现新版本后在后台下载，下载完成后可重启更新。",
+                        s.auto_download_update,
+                        |s, on| s.auto_download_update = on,
+                    ),
+                ],
             ))
             .child(self.about_details(ui, w, cx))
-            .child(section(ui, "诊断").mt(ui.s(24.)))
-            .child(setting(
+            .child(section(ui, "诊断").mt(ui.s(14.)))
+            .child(settings_group(
                 ui,
-                "本地诊断日志",
-                "仅记录版本、时间、故障类型和崩溃源码位置，不记录录音、识别文字或异常载荷。",
-                ui.button("open-diagnostics", Variant::Outline, Size::Small)
-                    .child("打开日志目录")
-                    .on_click(|_, _, _| crate::diagnostics::open_logs()),
+                [setting(
+                    ui,
+                    "本地诊断日志",
+                    "仅记录版本、时间、故障类型和崩溃源码位置，不记录录音、识别文字或异常载荷。",
+                    ui.button("open-diagnostics", Variant::Outline, Size::Small)
+                        .child("打开日志目录")
+                        .on_click(|_, _, _| crate::diagnostics::open_logs()),
+                )],
             ))
             .child(self.timing_card(ui, hub, cx))
     }
@@ -63,7 +72,7 @@ impl SettingsView {
         );
         column()
             .gap(ui.s(10.))
-            .child(section(ui, "关于 OddlyVoice").mt(ui.s(24.)))
+            .child(section(ui, "关于 OddlyVoice").mt(ui.s(14.)))
             .child(
                 row()
                     .gap(ui.s(12.))
@@ -134,12 +143,12 @@ impl SettingsView {
                     })),
             );
         }
-        let mut body = column().flex_shrink_0().gap(ui.s(10.)).child(setting(
+        let mut body = column().flex_shrink_0().gap(ui.s(10.)).child(settings_group(ui, [setting(
             ui,
             "听写耗时统计",
             format!("每类只保留最近 {LIMIT} 次成功交付的耗时。仅存于内存，关闭统计或退出即清空。"),
             controls.child(toggle),
-        ));
+        )]));
         if !enabled {
             return body;
         }
@@ -186,15 +195,16 @@ impl SettingsView {
                         ms(summary.p99),
                     ],
                 );
-                card = card.child(if i + 1 == METRICS.len() {
-                    line.border_t_1()
-                        .border_color(ui.role("border-quaternary"))
-                        .pt(ui.s(8.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui.primary())
+                if i + 1 == METRICS.len() {
+                    card = card
+                        .child(settings_divider(ui, "timing-total-divider"))
+                        .child(
+                            line.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui.primary()),
+                        );
                 } else {
-                    line
-                });
+                    card = card.child(line);
+                }
             }
             #[cfg(feature = "screenshots")]
             let card = card.test_support();

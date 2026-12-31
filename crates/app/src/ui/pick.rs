@@ -111,7 +111,7 @@ fn best_recording_preview(model: &PickModel) -> &str {
 }
 
 /// 将预计算好的 `(segment, changed)` 转为 GPUI 原生 `StyledText` 字节区间高亮（保留原生中英文换行）
-fn build_diff_styled_text(
+pub(super) fn build_diff_styled_text(
     text: &str,
     diff_segs: &[(String, bool)],
     highlight_color: gpui_kit::Hsla,
@@ -412,6 +412,7 @@ impl RenderContext {
                     "定稿完成，回车确认",
                 ),
                 FinalizedState::Skipped => success("候选一致 · 已省去 LLM"),
+                FinalizedState::Failed if model.can_retry_llm => failure("定稿失败，可重试或手选"),
                 FinalizedState::Failed => failure("定稿失败，请手选"),
                 FinalizedState::Idle => progress("pick-hd-idle", "定稿中"),
             };
@@ -1249,13 +1250,34 @@ impl PickView {
         let selectable = matches!(fin.state, FinalizedState::Ready | FinalizedState::Skipped);
         let active = model.sel_final && selectable;
         let display_text = match fin.state {
-            FinalizedState::Idle => "等待各渠道定稿后生成…".to_string(),
+            FinalizedState::Idle => "正在收集识别结果…".to_string(),
             FinalizedState::Busy if fin.text.is_empty() => {
                 "LLM 正在综合对比各渠道结果…".to_string()
             }
             _ => fin.text.clone(),
         };
         let meta_el = match fin.state {
+            FinalizedState::Failed if model.can_retry_llm => {
+                let tx = rc.tx.clone();
+                let session = model.session;
+                let retry = div()
+                    .id("pick-retry-llm")
+                    .cursor_pointer()
+                    .rounded(ui.s(6.))
+                    .px(ui.s(8.))
+                    .py(ui.s(2.))
+                    .bg(primary_bg)
+                    .hover(|s| s.bg(primary_bg_hover))
+                    .text_size(ui.fs(12.))
+                    .text_color(primary)
+                    .child("重试定稿")
+                    .on_click(move |_, _, _| {
+                        let _ = tx.send(Msg::PickRetryLlm(session));
+                    });
+                #[cfg(feature = "screenshots")]
+                let retry = retry.test_support();
+                div().child(retry)
+            }
             FinalizedState::Busy => div().child(qoder_thinking_matrix(
                 primary,
                 rc.elapsed,

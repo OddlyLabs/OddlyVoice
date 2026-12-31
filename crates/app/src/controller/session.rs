@@ -184,14 +184,26 @@ pub(super) struct PickSession {
     pub llm_started: bool,
     pub jev_status: JevStatus,
     pub jev_started: bool,
-    pub jev_wait_scheduled: bool,
+    pub post_wait_scheduled: bool,
 }
 
 impl PickSession {
-    pub fn any_pending(&self) -> bool {
+    pub fn pending_count(&self) -> usize {
         self.rows
             .iter()
-            .any(|r| matches!(r.state, RowState::Listen | RowState::Wait))
+            .filter(|r| matches!(r.state, RowState::Listen | RowState::Wait))
+            .count()
+    }
+
+    pub fn final_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.state == RowState::Final && !r.text.trim().is_empty())
+            .count()
+    }
+
+    pub fn any_pending(&self) -> bool {
+        self.pending_count() > 0
     }
 
     pub fn abort_post_process_tasks(&mut self) {
@@ -201,7 +213,7 @@ impl PickSession {
         }
         self.llm_started = false;
         self.jev_started = false;
-        self.jev_wait_scheduled = false;
+        self.post_wait_scheduled = false;
         self.jev_status = JevStatus::Idle;
     }
 }

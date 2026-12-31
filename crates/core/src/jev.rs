@@ -140,7 +140,7 @@ impl Default for JevConfig {
             model: String::new(),
             pool: String::new(),
             selection_threshold: SelectionThreshold::TwoThirds,
-            selection_wait_ms: 2500,
+            selection_wait_ms: 1000,
             skip_similar: default_skip_similar(),
             similarity_threshold: default_similarity_threshold(),
             min_confidence: default_min_confidence(),

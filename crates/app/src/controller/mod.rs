@@ -12,6 +12,7 @@ pub use models::{
     PickHistoryView, PickModel, Row, RowState, UiEvent,
 };
 
+use crate::activity::{self, SentActivityStore};
 use crate::diagnostics::{Event, record};
 use crate::history::{Delivery, HistoryStore};
 use crate::hotkey::{Config as HotConfig, HotEvent, Shared as HotShared};
@@ -91,6 +92,7 @@ pub struct Controller {
     ui_tx: UnboundedSender<UiEvent>,
     plugins: Vec<InstalledPlugin>,
     history: HistoryStore,
+    sent_activity: SentActivityStore,
     recorder: Option<Recorder>,
     standby: Option<StandbyRecorder>,
     standby_token: u64,
@@ -141,7 +143,7 @@ pub fn spawn(
     ui_tx: UnboundedSender<UiEvent>,
     last_multi_candidates: Arc<RwLock<Vec<CandidateInput>>>,
 ) {
-    let ctl = Controller::new(
+    let mut ctl = Controller::new(
         settings,
         settings_rev,
         plugins,
@@ -150,6 +152,9 @@ pub fn spawn(
         ui_tx,
         last_multi_candidates,
     );
+    let path = oddly_core::util::data_file("sent-activity.json");
+    ctl.sent_activity = SentActivityStore::open(path);
+    ctl.emit_sent_activity();
     tokio::spawn(ctl.supervise(rx));
 }
 
@@ -208,6 +213,7 @@ impl Controller {
             ui_tx,
             plugins,
             history: HistoryStore::default(),
+            sent_activity: SentActivityStore::default(),
             recorder: None,
             standby: None,
             standby_token: 0,
@@ -466,6 +472,21 @@ impl Controller {
         let _ = self.ui_tx.send(UiEvent::History(self.history.snapshot()));
     }
 
+    fn record_sent_activity(&mut self, text: &str) {
+        if self.settings().history_enabled && !text.trim().is_empty() {
+            if self.sent_activity.record(activity::today()).is_err() {
+                record(Event::SaveFailed);
+            }
+            self.emit_sent_activity();
+        }
+    }
+
+    fn emit_sent_activity(&self) {
+        let _ = self
+            .ui_tx
+            .send(UiEvent::SentActivity(self.sent_activity.snapshot()));
+    }
+
     fn handle(&mut self, m: Msg) {
         match m {
             #[cfg(test)]
@@ -526,13 +547,13 @@ impl Controller {
             Msg::Timeout { token } if token == self.timeout_token && !self.session.is_idle() => {
                 self.on_timeout();
             }
-            Msg::JevWaitExpired {
+            Msg::PostWaitExpired {
                 generation,
                 post_gen,
             } if generation == self.generation => {
                 let matches = matches!(
                     &self.session,
-                    Session::Pick(pick) if pick.post_process_gen == post_gen
+                    Session::Pick(pick) if pick.post_process_gen == post_gen && !pick.choose_pending
                 );
                 if matches {
                     self.maybe_trigger_post_process(true);
@@ -591,6 +612,7 @@ impl Controller {
             {
                 self.choose_final(Route::Manual)
             }
+            Msg::PickRetryLlm(session) => self.retry_llm(session),
             Msg::PickHistory(session, id)
                 if matches!(&self.session, Session::Pick(p)
                 if p.session_id == session && p.history_open) =>
@@ -737,6 +759,10 @@ impl Controller {
                 let _ = self.ui_tx.send(UiEvent::ClearRecovery);
                 self.history_epoch = self.history_epoch.wrapping_add(1);
                 self.history.clear();
+                if self.sent_activity.clear().is_err() {
+                    record(Event::SaveFailed);
+                }
+                self.emit_sent_activity();
                 self.last_multi_candidates
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -839,6 +865,7 @@ impl Controller {
             }
             Msg::PasteFinished {
                 history_epoch,
+                new_dictation,
                 text,
                 provider_id,
                 outcome,
@@ -850,6 +877,9 @@ impl Controller {
                 match outcome {
                     PasteOutcome::Pasted => {
                         self.record_history(&text, &provider_id, Delivery::Sent);
+                        if new_dictation {
+                            self.record_sent_activity(&text);
+                        }
                     }
                     PasteOutcome::Failed => {
                         let msg = self.keep_undelivered(&text, &provider_id);
@@ -1916,7 +1946,7 @@ impl Controller {
                 llm_started: false,
                 jev_status: JevStatus::Idle,
                 jev_started: false,
-                jev_wait_scheduled: false,
+                post_wait_scheduled: false,
             }));
             self.recording = true;
             self.sync_picking_hook();
@@ -2103,6 +2133,7 @@ impl Controller {
                         let _ = self.ui_tx.send(UiEvent::Timing(timing.finish()));
                     }
                     self.record_history(&formatted, &provider_id, Delivery::Sent);
+                    self.record_sent_activity(&formatted);
                 } else {
                     interruption = Some(self.keep_undelivered(&text, &provider_id));
                 }
@@ -2203,7 +2234,7 @@ impl Controller {
         if !self.recording {
             self.remember_candidates();
             if !choose_pending_now {
-                self.maybe_schedule_jev_wait();
+                self.maybe_schedule_post_wait();
                 self.maybe_trigger_post_process(finished);
             }
         }
@@ -2473,7 +2504,14 @@ impl Controller {
                 }
 
                 // 说完自动展开候选面板（除非已开启 LLM 自动上屏或 Jev 自动优选）
-                self.maybe_schedule_jev_wait();
+                self.maybe_schedule_post_wait();
+                // 流式渠道可能在松开录音键前已经返回了足够的定稿。
+                if !choose_pending_now
+                    && self.settings().llm.wait_sources >= 2
+                    && self.settings().llm.is_configured()
+                {
+                    self.maybe_trigger_post_process(false);
+                }
                 let auto_silent = self.settings().auto_insert();
                 let mut need_sync = false;
                 if let Session::Pick(pick) = &mut self.session
@@ -2598,6 +2636,7 @@ impl Controller {
         let text_owned = text.to_string();
         let pid_owned = provider_id.to_string();
         let history_epoch = self.history_epoch;
+        let new_dictation = route.is_some();
         let tx = self.tx.clone();
         // 已确认的交付按提交顺序进行，取消下一轮录音不会丢弃上一轮的结果。
         self.pending_pastes += 1;
@@ -2640,6 +2679,7 @@ impl Controller {
             }
             let _ = tx.send(Msg::PasteFinished {
                 history_epoch,
+                new_dictation,
                 text: adjusted.unwrap_or(text_owned),
                 provider_id: pid_owned,
                 outcome,
@@ -2763,6 +2803,7 @@ enum ImmediatePickAction {
 #[cfg(test)]
 mod tests {
     mod delivery;
+    mod fusion;
 
     use super::*;
     use oddly_core::jev::JevMode;
@@ -2965,7 +3006,7 @@ mod tests {
             llm_started: false,
             jev_status: JevStatus::Idle,
             jev_started: false,
-            jev_wait_scheduled: false,
+            post_wait_scheduled: false,
         }));
     }
 
@@ -3403,10 +3444,10 @@ mod tests {
             ],
             false,
         );
-        ctl.maybe_schedule_jev_wait();
+        ctl.maybe_schedule_post_wait();
         ctl.maybe_trigger_post_process(true);
         assert!(
-            matches!(&ctl.session, Session::Pick(p) if !p.jev_started && !p.jev_wait_scheduled)
+            matches!(&ctl.session, Session::Pick(p) if !p.jev_started && !p.post_wait_scheduled)
         );
         ctl.done("d", 0, Ok("下午四点开会".into()));
         let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -3768,7 +3809,7 @@ mod tests {
                     panic!()
                 };
                 pick.expanded = false;
-                ctl.handle(Msg::JevWaitExpired {
+                ctl.handle(Msg::PostWaitExpired {
                     generation: ctl.generation,
                     post_gen: 0,
                 });
@@ -3948,7 +3989,7 @@ mod tests {
         if let Session::Pick(pick) = &mut ctl.session {
             pick.abort_post_process_tasks();
         }
-        ctl.handle(Msg::JevWaitExpired {
+        ctl.handle(Msg::PostWaitExpired {
             generation,
             post_gen: 0,
         });
@@ -4118,6 +4159,7 @@ mod tests {
         ctl.handle(Msg::ClearHistory);
         ctl.handle(Msg::PasteFinished {
             history_epoch,
+            new_dictation: true,
             text: "旧回执".into(),
             provider_id: "a".into(),
             outcome: PasteOutcome::Pasted,

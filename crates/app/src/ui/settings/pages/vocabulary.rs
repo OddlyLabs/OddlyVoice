@@ -1,4 +1,4 @@
-use super::{note, title};
+use super::{note, settings_group, title};
 use crate::ui::settings::*;
 use crate::vocabulary::{MAX_TERM_CHARS, MAX_TERMS, clean_term};
 
@@ -43,16 +43,16 @@ impl SettingsView {
             .gap(ui.s(12.))
             .child(title(ui, "个人词库"))
             .child(note(ui, "用来记住人名、术语和项目名。词条保存在这台设备上，退出后仍保留。它们可以帮助推荐候选，软件不会按词库自动替换听写文字。"))
-            .child(self.switch(
+            .child(settings_group(ui, [self.switch(
                 ui, "从手动确认的候选学词",
                 "多渠道结果有差异时，尝试从你明确选中的版本中提取短词。同一个词在两次听写中得到确认后生效。关闭后保留已有词条。",
                 v.learn_from_choices, |s, on| s.vocabulary.learn_from_choices = on,
-            ))
-            .child(self.switch(
+            ),
+            self.switch(
                 ui, "将词条发给 Groq Whisper",
                 "仅在使用 Groq Whisper 插件连接 Groq 官方服务听写时，将少量已生效的词条随录音发送。请勿添加敏感信息。",
                 v.send_to_groq, |s, on| s.vocabulary.send_to_groq = on,
-            ))
+            )]))
             .child(row().gap(ui.s(8.)).child(div().min_w_0().flex_1().child(ui.input(
                 "vocabulary-input", &self.vocabulary_input, "输入人名或术语",
             ))).child(
@@ -96,8 +96,6 @@ impl SettingsView {
                 row()
                     .gap(ui.s(8.))
                     .py(ui.s(6.))
-                    .border_b_1()
-                    .border_color(ui.border())
                     .child(div().min_w_0().flex_1().child(term.text.clone()))
                     .child(ui.badge(status, tone))
                     .child(

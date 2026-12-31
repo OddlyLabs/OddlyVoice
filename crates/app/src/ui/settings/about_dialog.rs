@@ -5,10 +5,13 @@ use gpui_kit::{
 };
 use std::time::Instant;
 
+mod sticker;
+
 pub(super) struct AboutDialog {
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     opened: Instant,
+    sticker: sticker::Sticker,
 }
 
 const MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13 4 5Q4 3 6 4L10 7Q12 6 14 7L18 4Q20 3 20 5L21 13Q22 20 12 20T3 13Z"/><path d="M9 12v2m6-2v2"/></svg>"#;
@@ -25,6 +28,7 @@ impl SettingsView {
             focus,
             previous,
             opened: Instant::now(),
+            sticker: sticker::Sticker::default(),
         });
         cx.notify();
     }
@@ -51,7 +55,7 @@ impl SettingsView {
         let scale = ui
             .ui_scale()
             .min((f32::from(viewport.width) - 32.) / 384.)
-            .min((f32::from(viewport.height) - 32.) / 404.);
+            .min((f32::from(viewport.height) - 32.) / 402.);
         let ui = ui.with_ui_scale(scale);
         let t = motion::ease_emphasized(motion::progress(
             state.opened,
@@ -61,17 +65,7 @@ impl SettingsView {
         if t < 1. && self.window_visible {
             w.request_animation_frame();
         }
-        let (src, logo_size) = crate::assets::brand_logo(
-            if ui.is_dark() {
-                crate::assets::LogoVariant::FullDark
-            } else {
-                crate::assets::LogoVariant::FullLight
-            },
-            self.logo_frame,
-            f32::from(ui.s(72.)),
-            w,
-            cx,
-        );
+        let logo = self.about_sticker(&state.sticker, ui, w, cx);
         let pattern = div()
             .absolute()
             .inset_0()
@@ -95,7 +89,7 @@ impl SettingsView {
             .relative()
             .overflow_hidden()
             .w(ui.s(384.))
-            .h(ui.s(404.))
+            .h(ui.s(402.))
             .top(ui.s((1. - t) * 8.))
             .rounded(ui.s(13.))
             .bg(ui.role("bg-elevated"))
@@ -109,20 +103,14 @@ impl SettingsView {
                     .relative()
                     .size_full()
                     .items_center()
-                    .pt(ui.s(42.))
-                    .pb(ui.s(20.))
+                    .pt(ui.s(24.))
+                    .pb(ui.s(18.))
                     .text_color(ui.text())
                     .line_height(ui.fs(20.))
+                    .child(logo)
                     .child(
                         div()
-                            .size(px(logo_size))
-                            .rounded(px(logo_size * 0.225))
-                            .shadow_md()
-                            .child(img(src).size(px(logo_size))),
-                    )
-                    .child(
-                        div()
-                            .mt(ui.s(22.))
+                            .mt(ui.s(8.))
                             .text_size(ui.fs(16.))
                             .line_height(ui.fs(24.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -130,16 +118,18 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .mt(ui.s(5.))
+                            .mt(ui.s(4.))
                             .text_color(ui.subtle())
-                            .text_size(ui.fs(14.))
+                            .text_size(ui.fs(13.))
+                            .line_height(ui.fs(22.))
                             .child("说出想法，落笔成文"),
                     )
                     .child(
                         column()
-                            .mt(ui.s(38.))
-                            .gap(ui.s(10.))
-                            .text_size(ui.fs(13.))
+                            .mt(ui.s(40.))
+                            .gap(ui.s(12.))
+                            .text_size(ui.fs(12.))
+                            .line_height(ui.fs(18.))
                             .children(details.map(|(label, value)| {
                                 row()
                                     .gap(ui.fs(14.))

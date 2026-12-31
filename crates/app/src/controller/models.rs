@@ -1,6 +1,6 @@
-use crate::history::HistorySnapshot;
 use crate::hotkey::HotEvent;
 use crate::settings::{Combo, Settings, Shortcut};
+use crate::{activity::SentActivity, history::HistorySnapshot};
 use oddly_core::audio::Recorder;
 use oddly_core::jev::JevPickResult;
 use oddly_core::llm::{FusionOutcome, LlmTestResult};
@@ -90,6 +90,7 @@ pub struct PickModel {
     pub hovered: Option<HoverTarget>,
     /// 松手时已锁定悬停行、正等待该行最后几百毫秒定稿后自动上屏
     pub locked_pending: bool,
+    pub can_retry_llm: bool,
     /// 当前长按录音键名称（如「右 Alt」），用于底部提示
     pub hold_key_name: String,
     pub rows: Vec<Row>,
@@ -158,6 +159,7 @@ pub enum UiEvent {
     Pick(PickModel),
     Compare(CompareModel),
     History(HistorySnapshot),
+    SentActivity(SentActivity),
     Microphones(Vec<String>),
     MeterError(Option<String>),
     UpdateStatus(crate::updater::UpdateState),
@@ -261,7 +263,7 @@ pub enum Msg {
     Timeout {
         token: u64,
     },
-    JevWaitExpired {
+    PostWaitExpired {
         generation: u64,
         post_gen: u64,
     },
@@ -285,6 +287,7 @@ pub enum Msg {
     PickExpand(bool),
     PickChoose(u64, usize),
     PickChooseFinal(u64),
+    PickRetryLlm(u64),
     PickHistory(u64, u64),
     PickHoverEnter(u64, HoverTarget),
     PickHoverLeave(u64, HoverTarget),
@@ -346,6 +349,7 @@ pub enum Msg {
     },
     PasteFinished {
         history_epoch: u64,
+        new_dictation: bool,
         text: String,
         provider_id: String,
         outcome: PasteOutcome,

@@ -661,8 +661,6 @@ impl SettingsView {
                             row()
                                 .gap(ui.s(10.))
                                 .py(ui.s(6.))
-                                .border_t_1()
-                                .border_color(ui.role("border-quaternary"))
                                 .child(
                                     ui.button(
                                         chk_id,

@@ -2,7 +2,7 @@
 use crate::settings::{Settings, ThemeFamily};
 use crate::ui::{
     self, AppHub, hud, pick,
-    settings::{ABOUT_SCROLL_ID, INSTALLED_SCROLL_ID, SettingsView},
+    settings::{ABOUT_SCROLL_ID, APPEARANCE_SCROLL_ID, INSTALLED_SCROLL_ID, SettingsView},
 };
 use crate::updater::{self, UpdateState};
 use crate::{assets, controller::UiEvent};
@@ -156,6 +156,10 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.click("toggle-sidebar", cx)?;
     window.save("plugins", cx)?;
     window.expect_selected("eng-installed", cx)?;
+    let plugin_count = cx.read_entity(&hub, |h, _| h.plugins.len());
+    // The plugin card has one line per adjacent pair. The single-item
+    // multi-channel card above it adds no line.
+    window.expect_settings_dividers(plugin_count - 1, cx)?;
     window.click("installed-add", cx)?;
     window.save("add-plugins", cx)?;
     window.expect_selected("eng-add", cx)?;
@@ -174,7 +178,7 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.save("custom-endpoint-review", cx)?;
     window.click("cancel-import", cx)?;
     window.click("dock-history", cx)?;
-    window.save("history", cx)?;
+    capture_history_activity(&window, &hub, cx).await?;
     window.expect_selected("hist-all", cx)?;
     window.check(cx, |w| {
         anyhow::ensure!(w.try_find("eng-add").is_none());
@@ -186,25 +190,7 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.save("compare", cx)?;
     window.expect_selected("dock-engines", cx)?;
     window.expect_selected("eng-compare", cx)?;
-
-    cx.update(|cx| {
-        hub.update(cx, |h, cx| {
-            h.apply_ui_event(
-                UiEvent::Compare(crate::controller::CompareModel {
-                    active: true,
-                    ..Default::default()
-                }),
-                cx,
-            )
-        })
-    });
-    window.click("dock-history", cx)?;
-    window.expect_selected("eng-compare", cx)?;
-    cx.update(|cx| {
-        hub.update(cx, |h, cx| {
-            h.apply_ui_event(UiEvent::Compare(Default::default()), cx)
-        })
-    });
+    capture_compare_results(&window, &hub, cx).await?;
 
     window.click("open-settings", cx)?;
     window.save("general", cx)?;
@@ -220,6 +206,8 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     })?;
     window.click("settings-intelligence", cx)?;
     window.save("intelligence", cx)?;
+    window.expect_settings_dividers(1, cx)?;
+    window.check_painted_settings_divider(cx)?;
     window.click("settings-vocabulary", cx)?;
     window.expect_selected("settings-vocabulary", cx)?;
     anyhow::ensure!(cx.read_entity(&hub, |h, _| {
@@ -267,7 +255,26 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     anyhow::ensure!(cx.read_entity(&hub, |h, _| {
         h.snapshot_settings.vocabulary.terms.is_empty()
     }));
-    window.click("settings-about", cx)?;
+    window.click("settings-help", cx)?;
+    window.expect_selected("settings-help", cx)?;
+    window.save("help", cx)?;
+    window.click("help-goto-keys", cx)?;
+    window.expect_selected("settings-keys", cx)?;
+    window.click("settings-help", cx)?;
+    window.click("help-goto-intelligence", cx)?;
+    window.expect_selected("settings-intelligence", cx)?;
+    window.click("settings-help", cx)?;
+    window.update(cx, |w, cx| {
+        settle(w, cx);
+        w.scroll(
+            "help-goto-plugins",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-420.))),
+            cx,
+        );
+        Ok(())
+    })?;
+    window.click("help-goto-about", cx)?;
+    window.expect_selected("settings-about", cx)?;
     check_update_layout(handle, &window, &hub, cx).await?;
     anyhow::ensure!(!cx.read_entity(&hub, |h, _| h.timing.enabled()));
     window.click("timing-toggle", cx)?;
@@ -318,6 +325,7 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.click("close-about", cx)?;
     window.click("settings-about-dialog", cx)?;
     window.save("about-dialog", cx)?;
+    check_about_sticker(&window, cx)?;
     window.click("close-about", cx)?;
     window.click("settings-appearance", cx)?;
     window.save("appearance", cx)?;
@@ -334,6 +342,29 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.click("theme-forest", cx)?;
     window.show_candidate_settings(cx)?;
     window.save("candidate-appearance", cx)?;
+    window.update(cx, |w, cx| {
+        let offset = px(140.) - w.find("use-font-system").bounds().top();
+        w.scroll(
+            APPEARANCE_SCROLL_ID,
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), offset)),
+            cx,
+        );
+        Ok(())
+    })?;
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("use-font-system").visible(), "字体设置不可见");
+        Ok(())
+    })?;
+    window.save("appearance-fonts", cx)?;
+    window.update(cx, |w, cx| {
+        let offset = px(200.) - w.find("pick-mode").bounds().top();
+        w.scroll(
+            APPEARANCE_SCROLL_ID,
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), offset)),
+            cx,
+        );
+        Ok(())
+    })?;
     anyhow::ensure!(cx.read_entity(&hub, |h, _| h.snapshot_settings.pick_mode
         == crate::settings::PickMode::Compact));
     window.click("pick-mode", cx)?;
@@ -368,7 +399,26 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
         anyhow::ensure!(w.try_find("llm-url").is_some() && w.try_find("jev-wait-ms").is_none());
         Ok(())
     })?;
+    for (label, all, count) in [
+        ("全部来源", true, 0),
+        ("自动（过半）", false, 0),
+        ("3 个来源", false, 3),
+        ("2 个来源", false, 2),
+    ] {
+        window.click("llm-wait-sources", cx)?;
+        window.choose_menu_item(label, cx)?;
+        anyhow::ensure!(cx.read_entity(&hub, |h, _| {
+            let cfg = &h.snapshot_settings.llm;
+            cfg.wait_for_all == all && cfg.wait_sources == count
+        }));
+    }
     window.save("intelligence-fusion", cx)?;
+    for expected in [false, true] {
+        window.click("自动重试", cx)?;
+        anyhow::ensure!(
+            cx.read_entity(&hub, |h, _| h.snapshot_settings.llm.auto_retry == expected)
+        );
+    }
     capture_llm_models(&window, &hub, cx).await?;
     window.click("jev-mode", cx)?;
     window.choose_menu_item("二次编辑优选", cx)?;
@@ -466,7 +516,9 @@ async fn capture(cx: &mut AsyncApp) -> anyhow::Result<()> {
     window.choose_menu_item("管理语音插件…", cx)?;
     window.expect_selected("eng-installed", cx)?;
     window.click("plugin-cfg-web-speech", cx)?;
+    window.expect_settings_dividers(plugin_count - 1, cx)?;
     window.check(cx, |w| {
+        anyhow::ensure!(w.find_all("plugin-config-divider").len() == 1);
         anyhow::ensure!(w.find("cfg-browser").visible());
         anyhow::ensure!(w.find("cfg-test").disabled() == Some(true));
         Ok(())
@@ -678,6 +730,37 @@ impl PreviewWindow {
         })
     }
 
+    fn expect_settings_dividers(&self, expected: usize, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.check(cx, |w| {
+            for index in 0..expected {
+                anyhow::ensure!(
+                    w.find_all(("settings-divider", index)).len() == 1,
+                    "设置项之间应有且仅有一条虚线，位置 {index}"
+                );
+            }
+            anyhow::ensure!(
+                w.find_all(("settings-divider", expected)).is_empty(),
+                "末项后不应再有虚线"
+            );
+            Ok(())
+        })
+    }
+
+    fn check_painted_settings_divider(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.update(cx, |w, cx| {
+            settle(w, cx);
+            let line = w.find(("settings-divider", 0usize)).bounds();
+            let image = w.render_to_image()?;
+            let scale = w.scale_factor();
+            let x = (f32::from(line.center().x) * scale) as u32;
+            let y = (f32::from(line.center().y) * scale) as u32;
+            let bg = image.get_pixel(x, y - 2);
+            let dots = (x..x + 32).filter(|&x| image.get_pixel(x, y) != bg).count();
+            anyhow::ensure!(dots > 0 && dots < 32, "组内虚线应同时包含画线和空隙");
+            Ok(())
+        })
+    }
+
     fn show_candidate_settings(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         self.update(cx, |w, cx| {
             settle(w, cx);
@@ -711,12 +794,310 @@ impl PreviewWindow {
     }
 }
 
+fn check_about_sticker(window: &PreviewWindow, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent};
+
+    window.update(cx, |w, cx| {
+        let bounds = w.find("about-sticker").bounds();
+        let center = bounds.center();
+        let outside = center + point(bounds.size.width, px(0.));
+        let sample = |w: &mut Window, cx: &mut App, name: &str| -> anyhow::Result<_> {
+            settle(w, cx);
+            let image = w.render_to_image()?;
+            if !name.is_empty() {
+                image.save(format!("target/screenshots/about-{name}.png"))?;
+            }
+            let pixel = |y: f32| {
+                image
+                    .get_pixel(
+                        (f32::from(center.x) * w.scale_factor()) as u32,
+                        (f32::from(bounds.origin.y + bounds.size.height * y) * w.scale_factor())
+                            as u32,
+                    )
+                    .0
+            };
+            Ok([pixel(0.19), pixel(0.31), pixel(0.50), pixel(0.8)])
+        };
+        let down = || {
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: center,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            })
+        };
+        let up = |position| {
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            })
+        };
+        let flat = sample(w, cx, "")?;
+        w.simulate_mouse_move(center, cx);
+        let hover = sample(w, cx, "hover")?;
+        w.dispatch_event(down(), cx);
+        let pressed = sample(w, cx, "pressed")?;
+        anyhow::ensure!(
+            flat[0] != hover[0]
+                && hover[1] != pressed[1]
+                && hover[2] != pressed[2]
+                // 下沿的猫脸应始终可见，允许指针高光带来的亮度变化。
+                && [flat, hover, pressed].iter().all(|pixels| pixels[3][0] < 32),
+            "贴纸未按悬停、按住两档翻折 {flat:?} {hover:?} {pressed:?}"
+        );
+        w.dispatch_event(up(center), cx);
+        anyhow::ensure!(sample(w, cx, "")? == hover, "松手后应退回悬停状态");
+        w.dispatch_event(down(), cx);
+        settle(w, cx);
+        w.dispatch_event(
+            PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: outside,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        w.dispatch_event(up(outside), cx);
+        anyhow::ensure!(sample(w, cx, "")? == flat, "在图标外松手后应贴平");
+        Ok(())
+    })
+}
+
 fn settle(w: &mut Window, cx: &mut App) {
     w.render_frame(cx);
     for _ in 0..2 {
         w.simulate_next_frame(cx);
         w.render_frame(cx);
     }
+}
+
+async fn capture_compare_results(
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    use crate::controller::{CompareModel, Row, RowState};
+
+    let result = "请把渠道对比的验收记录整理成一份清单。";
+    let row = |id: &str, name: &str, text: &str, state, ms| Row {
+        provider_id: id.into(),
+        provider_name: name.into(),
+        provider_short: name.into(),
+        provider_icon: "microphone".into(),
+        requires_login: false,
+        text: text.into(),
+        diff_segs: Vec::new(),
+        state,
+        ms,
+    };
+    let mut rows = vec![
+        row(
+            "local",
+            "拥有很长显示名称的本地实时语音识别渠道",
+            result,
+            RowState::Final,
+            Some(120),
+        ),
+        row(
+            "cloud",
+            "云端语音",
+            "正在整理渠道对比的验收记录",
+            RowState::Wait,
+            None,
+        ),
+        row(
+            "other",
+            "备用语音",
+            "服务暂时不可用，请稍后再试。",
+            RowState::Error,
+            Some(10),
+        ),
+    ];
+    let apply = |cx: &mut AsyncApp, model| {
+        cx.update(|cx| hub.update(cx, |h, cx| h.apply_ui_event(UiEvent::Compare(model), cx)));
+    };
+    let mut listening = rows.clone();
+    for row in &mut listening {
+        row.state = RowState::Listen;
+        row.ms = None;
+        row.text.clear();
+    }
+    apply(
+        cx,
+        CompareModel {
+            active: true,
+            recording: true,
+            started_at: Some(std::time::Instant::now()),
+            rows: listening,
+        },
+    );
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("compare-start").disabled().is_none());
+        anyhow::ensure!(w.find("compare-stop").visible());
+        anyhow::ensure!(w.try_find("compare-manage").is_none());
+        Ok(())
+    })?;
+    window.save("compare-recording", cx)?;
+    apply(
+        cx,
+        CompareModel {
+            active: true,
+            rows: rows.clone(),
+            ..Default::default()
+        },
+    );
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find("compare-start").disabled() == Some(true));
+        anyhow::ensure!(w.find("compare-stop").visible());
+        anyhow::ensure!(w.try_find(("compare-fastest", 0usize)).is_none());
+        anyhow::ensure!(w.try_find(("compare-latency", 0usize)).is_none());
+        Ok(())
+    })?;
+    window.save("compare-processing", cx)?;
+    rows[1].state = RowState::Final;
+    rows[1].ms = Some(370);
+    rows[1].text = "整理渠道对比的验收记录。".into();
+    rows[1].diff_segs = vec![
+        ("整理渠道对比的验收记录".into(), false),
+        ("。".into(), true),
+    ];
+    apply(
+        cx,
+        CompareModel {
+            rows,
+            ..Default::default()
+        },
+    );
+    window.check(cx, |w| {
+        anyhow::ensure!(w.find(("compare-fastest", 0usize)).visible());
+        anyhow::ensure!(w.find(("compare-time", 1usize)).visible());
+        anyhow::ensure!(
+            w.find(("compare-latency", 0usize))
+                .label()
+                .is_some_and(|text| text.ends_with("120 毫秒"))
+        );
+        anyhow::ensure!(w.find(("compare-error", 2usize)).visible());
+        anyhow::ensure!(w.try_find(("compare-fastest", 1usize)).is_none());
+        anyhow::ensure!(w.try_find(("compare-time", 2usize)).is_none());
+        anyhow::ensure!(w.try_find(("result", 2usize)).is_none());
+        Ok(())
+    })?;
+    window.save("compare-results", cx)?;
+    window.click("theme", cx)?;
+    window.save("compare-results-dark", cx)?;
+    window.click("theme", cx)?;
+    resize(window.0, 720., 540., cx).await?;
+    window.check(cx, |w| {
+        let card = w.find(("compare-result", 0usize)).bounds();
+        let copy = w.find(("result", 0usize));
+        anyhow::ensure!(copy.visible() && copy.bounds().right() < card.right());
+        anyhow::ensure!(card.right() < w.viewport_size().width);
+        Ok(())
+    })?;
+    window.save("compare-results-compact", cx)?;
+    resize(window.0, 1240., 780., cx).await?;
+    apply(
+        cx,
+        CompareModel {
+            active: true,
+            ..Default::default()
+        },
+    );
+    window.click("dock-history", cx)?;
+    window.expect_selected("eng-compare", cx)?;
+    apply(cx, CompareModel::default());
+    Ok(())
+}
+
+async fn capture_history_activity(
+    window: &PreviewWindow,
+    hub: &Entity<AppHub>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    use crate::activity::{self, SentActivityStore};
+    use crate::history::{Delivery, HistoryStore};
+    use jiff::ToSpan as _;
+
+    let today = activity::today();
+    let today_id = format!("activity-{today}");
+    let yesterday = today - 1.day();
+    let yesterday_id = format!("activity-{yesterday}");
+    window.check(cx, |w| {
+        let square = w.find(today_id.clone());
+        anyhow::ensure!(square.label() == Some(format!("{today} · 已发送 0 条听写").as_str()));
+        anyhow::ensure!(w.find("clear-history").disabled() == Some(true));
+        Ok(())
+    })?;
+
+    let mut fixture = SentActivityStore::default();
+    for (offset, count) in [(0, 12), (1, 25), (3, 6), (7, 18), (9, 1)] {
+        for _ in 0..count {
+            fixture.record(today - offset.days())?;
+        }
+    }
+    for offset in 10i32..156 {
+        if offset % 7 < 5 && offset % 4 != 0 {
+            for _ in 0..(offset * 17 % 27) {
+                fixture.record(today - offset.days())?;
+            }
+        }
+    }
+    let mut history = HistoryStore::default();
+    history.push(
+        "这是一条听写记录，可复制，也可以插回草稿继续编辑。".into(),
+        "local".into(),
+        "一个用于检查窄窗口和大字号的本地实时语音识别渠道".into(),
+        "microphone".into(),
+        Delivery::Sent,
+        20,
+    );
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.apply_ui_event(UiEvent::SentActivity(fixture.snapshot()), cx);
+            h.apply_ui_event(UiEvent::History(history.snapshot()), cx);
+        })
+    });
+    window.check(cx, |w| {
+        let square = w.find(today_id.clone());
+        let previous = w.find(yesterday_id.clone());
+        anyhow::ensure!(square.visible() && previous.visible());
+        anyhow::ensure!(square.label() == Some(format!("{today} · 已发送 12 条听写").as_str()));
+        anyhow::ensure!(
+            previous.label() == Some(format!("{yesterday} · 已发送 25 条听写").as_str())
+        );
+        anyhow::ensure!(w.find("clear-history").disabled().is_none());
+        Ok(())
+    })?;
+    window.save("history", cx)?;
+
+    resize(window.0, 720., 540., cx).await?;
+    window.check(cx, |w| {
+        let square = w.find(today_id.clone());
+        anyhow::ensure!(square.visible() && square.bounds().right() < w.viewport_size().width);
+        Ok(())
+    })?;
+    window.save("history-compact", cx)?;
+    window.update(cx, |w, cx| {
+        w.scroll(
+            today_id,
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-350.))),
+            cx,
+        );
+        Ok(())
+    })?;
+    window.check(cx, |w| {
+        let card = w.find(("history-result", 0usize)).bounds();
+        for action in ["copy", "insert"] {
+            let button = w.find((action, 0usize));
+            anyhow::ensure!(button.visible() && button.bounds().right() < card.right());
+        }
+        Ok(())
+    })?;
+    window.save("history-record-compact", cx)?;
+    resize(window.0, 1240., 780., cx).await?;
+    Ok(())
 }
 
 async fn capture_llm_models(
@@ -803,7 +1184,16 @@ async fn capture_llm_models(
         );
         Ok(())
     })?;
+    window.update(cx, |w, cx| {
+        w.click("llm-fallback-model", cx);
+        w.input("fixture-large", cx);
+        Ok(())
+    })?;
     window.click("save-llm", cx)?;
+    anyhow::ensure!(
+        cx.read_entity(hub, |h, _| h.snapshot_settings.llm.fallback_model
+            == "fixture-large")
+    );
     anyhow::ensure!(cx.read_entity(hub, |h, _| h.snapshot_settings.llm.model == "fixture-small"));
     Ok(())
 }
@@ -1218,6 +1608,7 @@ async fn capture_overlays(cx: &mut AsyncApp) -> anyhow::Result<()> {
         ]
     };
 
+    let (pick_tx, mut pick_rx) = mpsc::unbounded_channel();
     let hub = cx.update(|cx| {
         ui::apply_theme("light", ThemeFamily::Forest, 100, 13, "misans", cx);
         let plugins = builtin_plugins();
@@ -1232,7 +1623,7 @@ async fn capture_overlays(cx: &mut AsyncApp) -> anyhow::Result<()> {
                 Arc::new(AtomicU64::new(0)),
                 plugins,
                 Arc::default(),
-                mpsc::unbounded_channel().0,
+                pick_tx,
                 mpsc::unbounded_channel().0,
                 None,
                 Arc::default(),
@@ -1278,6 +1669,33 @@ async fn capture_overlays(cx: &mut AsyncApp) -> anyhow::Result<()> {
 
     cx.update(|cx| {
         hub.update(cx, |h, cx| {
+            h.pick.can_retry_llm = true;
+            h.pick.session = 17;
+            h.pick.sel_final = false;
+            h.pick.finalized = Some(FinalizedRow {
+                state: FinalizedState::Failed,
+                text: "模型不存在（HTTP 400），请在智能定稿中重新获取并保存模型".into(),
+                note: String::new(),
+                ms: None,
+                source_provider: None,
+            });
+            cx.notify();
+        })
+    });
+    pick_win.update(cx, |_, w, cx| {
+        save_transparent("pick-retry", w, cx)?;
+        anyhow::ensure!(w.find("pick-retry-llm").visible());
+        w.click("pick-retry-llm", cx);
+        Ok::<_, anyhow::Error>(())
+    })??;
+    anyhow::ensure!(matches!(
+        pick_rx.try_recv(),
+        Ok(crate::controller::Msg::PickRetryLlm(17))
+    ));
+
+    cx.update(|cx| {
+        hub.update(cx, |h, cx| {
+            h.pick.can_retry_llm = false;
             h.snapshot_settings.jev.mode = oddly_core::jev::JevMode::Edit;
             h.pick.finalized = None;
             h.pick.sel_final = false;

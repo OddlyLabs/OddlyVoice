@@ -1,4 +1,4 @@
-use super::{error_banner, section, setting, title};
+use super::{error_banner, section, setting, settings_group, title};
 use crate::sound;
 use crate::ui::settings::*;
 
@@ -21,11 +21,8 @@ impl SettingsView {
         };
         let control_h = ui.ctrl_h(28., 13.);
         let wave_h = (f32::from(control_h) - f32::from(ui.s(6.))).max(14.);
-        let mut body = column()
-            .gap(ui.s(8.))
-            .pt(ui.s(14.))
-            .child(title(ui, "输入设备"))
-            .child(setting(
+        let mut devices = vec![
+            setting(
                 ui,
                 "麦克风",
                 "",
@@ -37,8 +34,8 @@ impl SettingsView {
                     choices,
                     |s, v| s.mic = v,
                 )),
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "测试音量",
                 "仅检测本机输入电平，不发送语音。",
@@ -80,30 +77,34 @@ impl SettingsView {
                                 cx.notify();
                             })),
                     ),
-            ));
+            ),
+        ];
         if self.meter
             && let Some(err) = &hub.meter_error
+            && let Some(test) = devices.pop()
         {
-            body = body.child(error_banner(ui, err.clone()));
+            devices.push(
+                column()
+                    .child(test)
+                    .child(error_banner(ui, err.clone()).mb(ui.s(14.))),
+            );
         }
-        body = body
-            .child(self.switch(
+        devices.push(self.switch(
                 ui,
                 "麦克风热备预录",
                 "保持非蓝牙麦克风待机并预录前 200ms 语音，消除长按开口漏字；关闭后仅在按键按下时临时开启。",
                 s.mic_preroll,
                 |s, on| s.mic_preroll = on,
-            ))
-            .child(section(ui, "录音时的声音"))
-            .child(self.switch(
-                ui,
-                "降低系统音量",
-                "停止录音后恢复音量。",
-                s.lower_system_volume,
-                |s, on| s.lower_system_volume = on,
             ));
+        let mut audio_settings = vec![self.switch(
+            ui,
+            "降低系统音量",
+            "停止录音后恢复音量。",
+            s.lower_system_volume,
+            |s, on| s.lower_system_volume = on,
+        )];
         if s.lower_system_volume {
-            body = body.child(setting(
+            audio_settings.push(setting(
                 ui,
                 "降低幅度",
                 "",
@@ -117,7 +118,7 @@ impl SettingsView {
                 ),
             ));
         }
-        body = body.child(self.switch(ui, "提示音", "", s.sound_enabled, |s, on| {
+        audio_settings.push(self.switch(ui, "提示音", "", s.sound_enabled, |s, on| {
             s.sound_enabled = on
         }));
         if s.sound_enabled {
@@ -142,7 +143,7 @@ impl SettingsView {
                     .map(|(_, v)| v.clone())
                     .unwrap_or_else(|| current.to_owned());
                 let selected = current.to_owned();
-                body = body.child(setting(
+                audio_settings.push(setting(
                     ui,
                     name,
                     "",
@@ -157,6 +158,12 @@ impl SettingsView {
                 ));
             }
         }
-        body
+        column()
+            .gap(ui.s(10.))
+            .pt(ui.s(14.))
+            .child(title(ui, "输入设备"))
+            .child(settings_group(ui, devices))
+            .child(section(ui, "录音时的声音"))
+            .child(settings_group(ui, audio_settings))
     }
 }

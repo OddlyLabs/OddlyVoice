@@ -1,4 +1,4 @@
-use super::{note, section, setting, title};
+use super::{note, section, setting, setting_content, setting_note, settings_group, title};
 use crate::ui::settings::*;
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -274,65 +274,30 @@ impl SettingsView {
         let active_font_name = crate::fonts::font_display_name(&s.font_family);
         let active_font_ready = hub.is_font_pack_available(&s.font_family);
 
-        let mut font_card = ui.card().child(
-            ui.table_header()
-                .child(div().flex_1().child("界面字体"))
-                .child("状态")
-                .child(div().w(ui.s(156.)).text_right().child("操作")),
-        );
-
         let sys_active = s.font_family == "system" || !active_font_ready;
-        font_card = font_card.child(
-            ui.table_row()
-                .min_h(ui.s(54.))
-                .py(ui.s(8.))
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(ui.s(2.))
-                        .child(
-                            row()
-                                .gap(ui.s(6.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child("系统默认字体"))
-                                .child(ui.badge("免下载", Tone::Neutral)),
-                        )
-                        .child(note(
-                            ui,
-                            if cfg!(windows) {
-                                "使用 Windows 默认 Microsoft YaHei UI，零额外体积开销"
-                            } else {
-                                "使用系统默认界面字体，零额外体积开销"
-                            },
-                        )),
-                )
-                .child(ui.badge(
-                    if sys_active { "使用中" } else { "可用" },
-                    if sys_active {
-                        Tone::Success
-                    } else {
-                        Tone::Neutral
-                    },
-                ))
-                .child(
-                    row().w(ui.s(156.)).justify_end().child(
-                        ui.button(
-                            "use-font-system",
-                            if sys_active {
-                                Variant::Secondary
-                            } else {
-                                Variant::Outline
-                            },
-                            Size::Small,
-                        )
-                        .when(sys_active, |b| b.child(icon("check").size(ui.s(12.))))
-                        .child(if sys_active { "使用中" } else { "选用" })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.hub.update(cx, |h, cx| h.select_font("system", cx));
-                        })),
-                    ),
-                ),
-        );
+        let mut fonts = vec![setting(
+            ui,
+            "系统默认字体",
+            if cfg!(windows) {
+                "使用 Windows 默认 Microsoft YaHei UI，无需下载。"
+            } else {
+                "使用系统默认界面字体，无需下载。"
+            },
+            ui.button(
+                "use-font-system",
+                if sys_active {
+                    Variant::Secondary
+                } else {
+                    Variant::Outline
+                },
+                Size::Small,
+            )
+            .when(sys_active, |b| b.child(icon("check").size(ui.s(12.))))
+            .child(if sys_active { "使用中" } else { "选用" })
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.hub.update(cx, |h, cx| h.select_font("system", cx));
+            })),
+        )];
 
         for (idx, pack) in crate::fonts::FONT_PACKS.iter().enumerate() {
             let pid = pack.id;
@@ -360,15 +325,15 @@ impl SettingsView {
 
             let sub_note = match dl_state {
                 Some(crate::fonts::FontDownloadState::Downloading { detail, .. }) => {
-                    note(ui, detail.clone()).text_color(ui.primary())
+                    setting_note(ui, detail.clone()).text_color(ui.primary())
                 }
                 Some(crate::fonts::FontDownloadState::Error(err)) => {
-                    note(ui, format!("下载失败：{err}")).text_color(ui.role("error"))
+                    setting_note(ui, format!("下载失败：{err}")).text_color(ui.role("error"))
                 }
-                _ => note(ui, format!("{} · {}", pack.vendor_desc, pack.weights_hint)),
+                _ => setting_note(ui, format!("{} · {}", pack.vendor_desc, pack.weights_hint)),
             };
 
-            let mut actions = row().w(ui.s(156.)).justify_end().gap(ui.s(6.));
+            let mut actions = row().gap(ui.s(6.));
             if downloaded && !is_downloading {
                 actions = actions.child(
                     ui.icon_button(("font-del", idx), "trash", "删除本地字体包")
@@ -422,25 +387,17 @@ impl SettingsView {
                 );
             }
 
-            font_card = font_card.child(
-                ui.table_row()
-                    .min_h(ui.s(58.))
-                    .py(ui.s(8.))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(ui.s(2.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(pack.display_name),
-                            )
-                            .child(sub_note.truncate()),
-                    )
+            fonts.push(setting_content(
+                ui,
+                pack.display_name,
+                Some(sub_note),
+                row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(ui.s(8.))
                     .child(status_badge)
                     .child(actions),
-            );
+            ));
         }
 
         column()
@@ -451,7 +408,8 @@ impl SettingsView {
                 ui,
                 "采用 Qoder 设计体系的 4 套独立配色主题，默认使用系统字体保持极简体积，并支持按需下载 MiSans、HarmonyOS Sans 与 OPPO Sans。",
             ))
-            .child(setting(
+            .child(settings_group(ui, [
+            setting(
                 ui,
                 "色彩模式",
                 "选择亮色、暗色或跟随系统外观自动切换。",
@@ -478,7 +436,8 @@ impl SettingsView {
                                 v.update(cx, |s| s.theme_family = next);
                             })),
                     ),
-            ))
+            ),
+            ]))
             .child(section(ui, "主题风格"))
             .child(
                 column()
@@ -489,8 +448,9 @@ impl SettingsView {
             )
             .child(self.candidate_overlay_preferences(ui, s, cx))
             .child(section(ui, "字体与缩放"))
-            .child(font_card)
-            .child(setting(
+            .child(settings_group(ui, fonts))
+            .child(settings_group(ui, [
+            setting(
                 ui,
                 "界面缩放",
                 "同步缩放主窗口、设置面板与语音候选浮窗；支持 Ctrl + / Ctrl - / Ctrl 0 快捷调节。",
@@ -529,8 +489,8 @@ impl SettingsView {
                                 .on_click(cx.listener(|v, _, _, cx| v.reset_ui_scale(cx))),
                         )
                     }),
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "字体大小",
                 "独立调节文字基础字号（11px–20px，默认 13px），实时生效于主界面与候选浮窗。",
@@ -572,7 +532,8 @@ impl SettingsView {
                                 })),
                         )
                     }),
-            ))
+            ),
+            ]))
             .child(
                 ui.card()
                     .p(ui.s(14.))
@@ -613,14 +574,15 @@ impl SettingsView {
                     )),
             )
             .child(section(ui, "悬浮导航栏"))
-            .child(self.switch(
+            .child(settings_group(ui, [
+            self.switch(
                 ui,
                 "合并悬浮栏",
                 "开启后将顶部导航与底部控制合并为单个悬浮胶囊；关闭为上下分体双胶囊。",
                 s.dock_joined,
                 |s, on| s.dock_joined = on,
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "悬浮栏材质",
                 "独立调整左侧悬浮胶囊的明暗外观。",
@@ -632,8 +594,8 @@ impl SettingsView {
                     dock_mode_opts,
                     |s, v| s.dock_appearance = v,
                 ),
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "悬浮栏透明度",
                 "调节左侧悬浮胶囊的半透明程度，透出底部窗口色调。",
@@ -645,70 +607,76 @@ impl SettingsView {
                     dock_opacity_opts,
                     |s, v| s.dock_opacity = v,
                 ),
-            ))
+            ),
+            ]))
     }
 
     fn candidate_overlay_preferences(&self, ui: QTheme, s: &Settings, cx: &Context<Self>) -> Div {
         column()
             .gap(ui.s(10.))
             .child(section(ui, "候选浮窗"))
-            .child(setting(
-                ui,
-                "多渠道交互模式",
-                s.pick_mode.desc(),
-                self.choose(
+            .child(settings_group(
+            ui,
+            [
+                setting(
                     ui,
-                    "pick-mode",
-                    s.pick_mode.label(),
-                    s.pick_mode,
-                    PickMode::ALL
-                        .into_iter()
-                        .map(|m| (m, m.label().into()))
-                        .collect(),
-                    |s, v| {
-                        s.pick_mode = v;
-                        s.pick_compact_while_recording = v != PickMode::Expanded;
-                    },
+                    "多渠道交互模式",
+                    s.pick_mode.desc(),
+                    self.choose(
+                        ui,
+                        "pick-mode",
+                        s.pick_mode.label(),
+                        s.pick_mode,
+                        PickMode::ALL
+                            .into_iter()
+                            .map(|m| (m, m.label().into()))
+                            .collect(),
+                        |s, v| {
+                            s.pick_mode = v;
+                            s.pick_compact_while_recording = v != PickMode::Expanded;
+                        },
+                    ),
                 ),
-            ))
-            .child(setting(
-                ui,
-                "多渠道自动上屏",
-                auto_insert_hint(s),
-                ui.button("pick-intelligence", Variant::Outline, Size::Medium)
-                    .child("智能定稿")
-                    .on_click(cx.listener(|v, _, _, cx| v.go(Intelligence, cx))),
-            ))
-            .child(setting(
-                ui,
-                "浮窗收起位置",
-                "收起候选浮窗后停靠在屏幕顶部或底部。",
-                self.choose(
+                setting(
                     ui,
-                    "pick-dock-edge",
-                    s.pick_dock_edge.label(),
-                    s.pick_dock_edge,
-                    [PickDockEdge::Bottom, PickDockEdge::Top]
-                        .into_iter()
-                        .map(|edge| (edge, edge.label().into()))
-                        .collect(),
-                    |s, v| s.pick_dock_edge = v,
+                    "多渠道自动上屏",
+                    auto_insert_hint(s),
+                    ui.button("pick-intelligence", Variant::Outline, Size::Medium)
+                        .child("智能定稿")
+                        .on_click(cx.listener(|v, _, _, cx| v.go(Intelligence, cx))),
                 ),
-            ))
-            .child(self.switch(
-                ui,
-                "点击选项框外自动关闭",
-                "录音结束后，点击候选选项框外部区域自动关闭弹窗。",
-                s.pick_click_outside_close,
-                |s, on| s.pick_click_outside_close = on,
-            ))
-            .child(self.switch(
-                ui,
-                "按选用次数排序",
-                "多渠道候选结果会优先显示常选渠道。关闭后恢复原顺序，暂停计数并保留已有记录。",
-                s.auto_sort_channels,
-                |s, on| s.auto_sort_channels = on,
-            ))
+                setting(
+                    ui,
+                    "浮窗收起位置",
+                    "收起候选浮窗后停靠在屏幕顶部或底部。",
+                    self.choose(
+                        ui,
+                        "pick-dock-edge",
+                        s.pick_dock_edge.label(),
+                        s.pick_dock_edge,
+                        [PickDockEdge::Bottom, PickDockEdge::Top]
+                            .into_iter()
+                            .map(|edge| (edge, edge.label().into()))
+                            .collect(),
+                        |s, v| s.pick_dock_edge = v,
+                    ),
+                ),
+                self.switch(
+                    ui,
+                    "点击选项框外自动关闭",
+                    "录音结束后，点击候选选项框外部区域自动关闭弹窗。",
+                    s.pick_click_outside_close,
+                    |s, on| s.pick_click_outside_close = on,
+                ),
+                self.switch(
+                    ui,
+                    "按选用次数排序",
+                    "多渠道候选结果会优先显示常选渠道。关闭后恢复原顺序，暂停计数并保留已有记录。",
+                    s.auto_sort_channels,
+                    |s, on| s.auto_sort_channels = on,
+                ),
+            ],
+        ))
     }
 }
 

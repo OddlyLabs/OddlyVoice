@@ -24,6 +24,11 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub fallback_model: String,
+    pub auto_retry: bool,
+    pub wait_for_all: bool,
+    /// 0 沿用过半或全部等待策略，2 以上按有效来源数立即触发。
+    pub wait_sources: usize,
     pub auto_insert: bool,
     pub stream: bool,
     pub timeout_ms: u64,
@@ -40,6 +45,10 @@ impl Default for LlmConfig {
             base_url: String::new(),
             api_key: String::new(),
             model: String::new(),
+            fallback_model: String::new(),
+            auto_retry: true,
+            wait_for_all: false,
+            wait_sources: 0,
             auto_insert: true,
             stream: true,
             timeout_ms: 8000,
@@ -387,10 +396,41 @@ pub async fn fuse(
     if !cfg.is_configured() {
         bail!("LLM 未配置");
     }
-    let res = call_openai(cfg, candidates, on_delta).await?;
+    let started = Instant::now();
+    let budget = Duration::from_millis(cfg.timeout_ms.clamp(2000, 30000));
+    let res = match call_openai(cfg, candidates, budget, &on_delta).await {
+        Ok(res) => res,
+        Err(err) => {
+            let mut next = cfg.clone();
+            let context = match err.downcast_ref::<Recoverable>() {
+                Some(Recoverable::MissingModel(_))
+                    if !cfg.fallback_model.trim().is_empty()
+                        && cfg.fallback_model.trim() != cfg.model.trim() =>
+                {
+                    next.model = cfg.fallback_model.trim().into();
+                    "主模型不可用，备用模型定稿失败"
+                }
+                Some(Recoverable::Temporary(_, delay)) if cfg.auto_retry => {
+                    if *delay > Duration::from_secs(1) || started.elapsed() + *delay >= budget {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(*delay).await;
+                    "自动重试后仍未完成"
+                }
+                _ => return Err(err),
+            };
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(err);
+            }
+            call_openai(&next, candidates, remaining, on_delta)
+                .await
+                .map_err(|e| anyhow!("{context}，{e}"))?
+        }
+    };
     Ok(FusionOutcome::Fused {
         text: res.text,
-        ms: res.ms,
+        ms: started.elapsed().as_millis() as u64,
         model: res.model,
         usage: res.usage,
     })
@@ -404,7 +444,82 @@ pub async fn test_connection(cfg: &LlmConfig) -> Result<LlmTestResult> {
         bail!("请先填好地址、API Key 和模型");
     }
     let cands = sample_candidates();
-    call_openai(cfg, &cands, |_| {}).await
+    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(2000, 30000));
+    call_openai(cfg, &cands, timeout, |_| {}).await
+}
+
+const RETRY_DELAY: Duration = Duration::from_millis(150);
+
+#[derive(Debug)]
+enum Recoverable {
+    MissingModel(u16),
+    Temporary(String, Duration),
+}
+
+impl std::fmt::Display for Recoverable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingModel(status) => write!(
+                f,
+                "模型不存在（HTTP {status}），请在智能定稿中重新获取并保存模型"
+            ),
+            Self::Temporary(message, _) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Recoverable {}
+
+fn transport_error(e: reqwest::Error) -> anyhow::Error {
+    if e.is_timeout() {
+        return Recoverable::Temporary("LLM 请求超时".into(), RETRY_DELAY).into();
+    }
+    if e.is_connect() || e.is_body() || e.is_decode() || (e.is_request() && !e.is_builder()) {
+        return Recoverable::Temporary("LLM 连接失败或中断".into(), RETRY_DELAY).into();
+    }
+    anyhow!("LLM 请求失败，请检查服务配置")
+}
+
+async fn service_error(resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return anyhow!("HTTP {status}，请检查 API Key 和模型访问权限");
+    }
+    if matches!(status, 408 | 429 | 500 | 502..=504) {
+        let delay = match resp.headers().get(reqwest::header::RETRY_AFTER) {
+            None => RETRY_DELAY,
+            Some(header) => header
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::MAX)
+                .max(RETRY_DELAY),
+        };
+        return Recoverable::Temporary(
+            format!("服务暂时不可用（HTTP {status}），请稍后重试"),
+            delay,
+        )
+        .into();
+    }
+    let body = read_error_body_bounded(resp).await;
+    let json = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let error = json.get("error").unwrap_or(&json);
+    let message = error["message"]
+        .as_str()
+        .unwrap_or(&body)
+        .to_ascii_lowercase();
+    if matches!(status, 400 | 404 | 422)
+        && (error["code"] == 20012
+            || error["code"] == "20012"
+            || error["code"] == "model_not_found"
+            || (message.contains("model")
+                && (message.contains("does not exist") || message.contains("not found")))
+            || message.contains("模型不存在"))
+    {
+        return Recoverable::MissingModel(status).into();
+    }
+    anyhow!("HTTP {status}，请检查服务地址、模型和请求参数")
 }
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -500,6 +615,13 @@ impl FusionStream {
             self.consume(preview)?;
         }
         if !self.done && !self.stopped {
+            if self.full.is_empty() {
+                return Err(Recoverable::Temporary(
+                    "定稿流提前中断，未收到结束标记".into(),
+                    RETRY_DELAY,
+                )
+                .into());
+            }
             bail!("定稿流提前中断，未收到结束标记");
         }
         Ok(())
@@ -509,10 +631,10 @@ impl FusionStream {
 async fn call_openai(
     cfg: &LlmConfig,
     candidates: &[CandidateInput],
+    timeout: Duration,
     on_delta: impl Fn(&str) + Send + Sync,
 ) -> Result<LlmTestResult> {
     let url = normalize_chat_url(&cfg.base_url)?;
-    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(2000, 30000));
     let client = shared_https_client();
 
     let mut body = json!({
@@ -537,16 +659,10 @@ async fn call_openai(
         .json(&body)
         .send()
         .await
-        .map_err(|e| anyhow!("LLM 请求失败：{}", e.without_url()))?;
+        .map_err(transport_error)?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let err_body = read_error_body_bounded(resp).await;
-        let detail = serde_json::from_str::<Value>(&err_body)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(String::from))
-            .unwrap_or_else(|| err_body.chars().take(160).collect());
-        bail!("LLM HTTP {}：{}", status.as_u16(), detail);
+    if !resp.status().is_success() {
+        return Err(service_error(resp).await);
     }
 
     let mut full = String::new();
@@ -560,7 +676,13 @@ async fn call_openai(
             ..Default::default()
         };
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| anyhow!("LLM 流式读取失败：{}", e.without_url()))?;
+            let bytes = chunk.map_err(|e| {
+                if parser.full.is_empty() {
+                    transport_error(e)
+                } else {
+                    anyhow!("定稿流中断，请手动重试")
+                }
+            })?;
             parser.feed(&bytes, &on_delta)?;
             if parser.done {
                 break;
@@ -571,7 +693,12 @@ async fn call_openai(
         model_used = parser.model;
         usage = parser.usage;
     } else {
-        let bytes = crate::util::read_response_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        let bytes = crate::util::read_response_bounded(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| match e.downcast::<reqwest::Error>() {
+                Ok(e) => transport_error(e),
+                Err(e) => e,
+            })?;
         let v: Value =
             serde_json::from_slice(&bytes).map_err(|e| anyhow!("LLM 响应解析失败：{e}"))?;
         check_finish(&v)?;
@@ -624,6 +751,116 @@ fn parse_usage(v: &Value) -> Option<TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn run_fusion(
+        mut cfg: LlmConfig,
+        responses: &[(&str, &str)],
+    ) -> (Result<FusionOutcome>, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.base_url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.enabled = true;
+        cfg.skip_similar = false;
+        cfg.api_key = "fixture".into();
+        cfg.model = "main".into();
+        let mut models = Vec::new();
+        let server = async {
+            for &(status, body) in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                stream.read_exact(&mut buf).await.unwrap();
+                let data = serde_json::from_slice::<Value>(&buf).unwrap();
+                models.push(data["model"].as_str().unwrap().to_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            std::future::pending::<()>().await
+        };
+        let candidates = sample_candidates();
+        let result = tokio::select! {
+            res = fuse(&cfg, &candidates, |_| {}) => res,
+            _ = server => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("unexpected extra request"),
+        };
+        (result, models)
+    }
+
+    const OK: (&str, &str) = ("200 OK", r#"{"choices":[{"message":{"content":"开会"}}]}"#);
+    const MISSING: (&str, &str) = (
+        "400 Bad Request",
+        r#"{"code":20012,"message":"Model does not exist. Please check it carefully.","data":null}"#,
+    );
+    const BUSY: (&str, &str) = ("503 Unavailable", "");
+
+    #[tokio::test]
+    async fn fusion_uses_only_the_configured_fallback_for_missing_models() {
+        let mut cfg = LlmConfig {
+            stream: false,
+            ..Default::default()
+        };
+        let (res, models) = run_fusion(cfg.clone(), &[MISSING]).await;
+        assert_eq!(models, ["main"]);
+        assert!(res.unwrap_err().to_string().contains("模型不存在"));
+        cfg.fallback_model = "backup".into();
+        let (res, models) = run_fusion(cfg.clone(), &[MISSING, OK]).await;
+        assert_eq!(models, ["main", "backup"]);
+        assert!(matches!(res, Ok(FusionOutcome::Fused { model, .. }) if model == "backup"));
+        for failure in [
+            ("401 Unauthorized", "private"),
+            ("400 Bad Request", "private"),
+            ("429 Busy\r\nRetry-After: 30", ""),
+        ] {
+            let (res, models) = run_fusion(cfg.clone(), &[failure]).await;
+            assert_eq!(models, ["main"]);
+            assert!(!res.unwrap_err().to_string().contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fusion_retries_once_before_output_and_counts_elapsed_time() {
+        let mut cfg = LlmConfig {
+            stream: false,
+            ..Default::default()
+        };
+        let (res, models) = run_fusion(cfg.clone(), &[BUSY, OK]).await;
+        assert_eq!(models, ["main", "main"]);
+        assert!(
+            matches!(res, Ok(FusionOutcome::Fused { text, ms, .. }) if text == "开会" && ms >= 145)
+        );
+        let (res, models) = run_fusion(cfg.clone(), &[BUSY, BUSY]).await;
+        assert!(res.is_err());
+        assert_eq!(models.len(), 2);
+        cfg.auto_retry = false;
+        let (res, models) = run_fusion(cfg, &[BUSY]).await;
+        assert!(res.is_err());
+        assert_eq!(models.len(), 1);
+        let partial = (
+            "200 OK",
+            r#"data: {"choices":[{"delta":{"content":"半句"}}]}"#,
+        );
+        let (res, models) = run_fusion(LlmConfig::default(), &[partial]).await;
+        assert!(res.is_err());
+        assert_eq!(models.len(), 1);
+    }
 
     #[test]
     fn url_validation_enforces_https_except_localhost() {

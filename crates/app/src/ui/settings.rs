@@ -52,6 +52,8 @@ const EXPANDED_WIDTH: f32 = 940.;
 pub(crate) const ABOUT_SCROLL_ID: (&str, usize) = ("panel-scroll", About as usize);
 #[cfg(feature = "screenshots")]
 pub(crate) const INSTALLED_SCROLL_ID: (&str, usize) = ("panel-scroll", InstalledPlugins as usize);
+#[cfg(feature = "screenshots")]
+pub(crate) const APPEARANCE_SCROLL_ID: (&str, usize) = ("panel-scroll", Appearance as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(super) enum HistoryFilter {
@@ -1151,7 +1153,7 @@ impl SettingsView {
             Draft => self.editor(ui, hub, w, cx),
             InstalledPlugins => self.installed_plugins(ui, hub, content_w, cx),
             AddPlugins => self.add_plugins(ui, hub, cx),
-            History => self.history(ui, hub, cx),
+            History => self.history(ui, hub, content_w, cx),
             Compare => self.compare(ui, hub, cx),
             Audio => self.audio(ui, hub, cx),
             Keys => self.keys(ui, hub, cx),

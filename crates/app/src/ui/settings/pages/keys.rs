@@ -1,4 +1,4 @@
-use super::{note, section, setting, title};
+use super::{note, section, setting, settings_group, title};
 use crate::ui::settings::*;
 
 impl SettingsView {
@@ -46,7 +46,7 @@ impl SettingsView {
             .iter()
             .map(|k| (k.id.to_owned(), k.name.to_owned()))
             .collect();
-        let mut body = column()
+        let body = column()
             .gap(ui.s(10.))
             .pt(ui.s(14.))
             .child(title(ui, "全局快捷键"))
@@ -54,55 +54,62 @@ impl SettingsView {
                 ui,
                 "在任意输入框中使用。录制时可按修饰键组合、功能键或鼠标中键和侧键。",
             ))
-            .child(setting(
+            .child(settings_group(
                 ui,
-                "长按说话",
-                "按住说话，松开结束。",
-                row()
-                    .gap(ui.s(8.))
-                    .child(self.choose(
+                [
+                    setting(
                         ui,
-                        "hold-key",
-                        s.hold_name(),
-                        s.hold_key.clone(),
-                        choices,
-                        |s, key| {
-                            s.hold_key = key;
-                            s.hold_combo = None;
-                        },
-                    ))
-                    .child(recorder("custom-hold", true)),
-            ))
-            .child(setting(
-                ui,
-                "点按切换",
-                "点按开始，再次点按结束。",
-                row()
-                    .gap(ui.s(8.))
-                    .child(note(
+                        "长按说话",
+                        "按住说话，松开结束。",
+                        row()
+                            .gap(ui.s(8.))
+                            .child(self.choose(
+                                ui,
+                                "hold-key",
+                                s.hold_name(),
+                                s.hold_key.clone(),
+                                choices,
+                                |s, key| {
+                                    s.hold_key = key;
+                                    s.hold_combo = None;
+                                },
+                            ))
+                            .child(recorder("custom-hold", true)),
+                    ),
+                    setting(
                         ui,
-                        s.tap_shortcut
-                            .as_ref()
-                            .map(|t| t.title())
-                            .unwrap_or_else(|| "未设置".into()),
-                    ))
-                    .child(recorder("custom-tap", false))
-                    .when(s.tap_shortcut.is_some(), |r| {
-                        r.child(ui.icon_button("clear-tap", "x", "停用点按").on_click(
-                            cx.listener(|v, _, _, cx| v.update(cx, |s| s.tap_shortcut = None)),
-                        ))
-                    }),
+                        "点按切换",
+                        "点按开始，再次点按结束。",
+                        row()
+                            .gap(ui.s(8.))
+                            .child(note(
+                                ui,
+                                s.tap_shortcut
+                                    .as_ref()
+                                    .map(|t| t.title())
+                                    .unwrap_or_else(|| "未设置".into()),
+                            ))
+                            .child(recorder("custom-tap", false))
+                            .when(s.tap_shortcut.is_some(), |r| {
+                                r.child(ui.icon_button("clear-tap", "x", "停用点按").on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.update(cx, |s| s.tap_shortcut = None)
+                                    }),
+                                ))
+                            }),
+                    ),
+                ],
             ))
-            .child(section(ui, "自动停止"))
-            .child(self.switch(
-                ui,
-                "静音时结束录音",
-                "适用于点按和面板听写。",
-                s.silence_stop,
-                |s, on| s.silence_stop = on,
-            ));
+            .child(section(ui, "自动停止"));
+        let mut automatic = vec![self.switch(
+            ui,
+            "静音时结束录音",
+            "适用于点按和面板听写。",
+            s.silence_stop,
+            |s, on| s.silence_stop = on,
+        )];
         if s.silence_stop {
-            body = body.child(setting(
+            automatic.push(setting(
                 ui,
                 "静音时长",
                 "",
@@ -121,7 +128,7 @@ impl SettingsView {
                 ),
             ));
         }
-        body.child(section(ui, "候选面板")).child(note(
+        body.child(settings_group(ui, automatic)).child(section(ui, "候选面板")).child(note(
             ui,
             format!(
                 "当前多渠道模式为「{}」。面板展开后可用 ↑ ↓ 选择、Enter 确认，或按数字键 1–9 直接选择。按 Tab 查看历史，按 Esc 取消。",

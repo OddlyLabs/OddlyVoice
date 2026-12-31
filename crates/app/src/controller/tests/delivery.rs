@@ -122,6 +122,10 @@ async fn timing_only_counts_successful_pastes_and_keeps_the_correct_history_stat
         assert_eq!(test.ctl.history.len(), 1);
         let item = test.ctl.history.get(0).unwrap();
         assert_eq!((item.text.as_str(), item.delivery), ("单路定稿", delivery));
+        assert_eq!(
+            test.ctl.sent_activity.snapshot().count(activity::today()),
+            u32::from(delivery == Delivery::Sent)
+        );
         let groups: Vec<_> = test.stats.groups().collect();
         if delivery != Delivery::Sent {
             assert!(groups.is_empty());
@@ -135,6 +139,27 @@ async fn timing_only_counts_successful_pastes_and_keeps_the_correct_history_stat
         assert!(last(0) <= last(1));
         assert_eq!(last(2) + last(3), last(4));
     }
+}
+
+#[tokio::test]
+async fn activity_excludes_old_text_and_paused_history_and_can_be_cleared() {
+    let (mut ctl, _) = make_test_controller(Settings::default());
+    let today = activity::today();
+    for (new_dictation, history_enabled, expected) in
+        [(false, true, 0), (true, false, 0), (true, true, 1)]
+    {
+        ctl.cached_settings.history_enabled = history_enabled;
+        ctl.handle(Msg::PasteFinished {
+            history_epoch: ctl.history_epoch,
+            new_dictation,
+            text: "测试听写".into(),
+            provider_id: "a".into(),
+            outcome: PasteOutcome::Pasted,
+        });
+        assert_eq!(ctl.sent_activity.snapshot().count(today), expected);
+    }
+    ctl.handle(Msg::ClearHistory);
+    assert!(ctl.sent_activity.snapshot().is_empty());
 }
 
 #[tokio::test]

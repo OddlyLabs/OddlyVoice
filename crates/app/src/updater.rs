@@ -287,9 +287,14 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
+// OddlyLabs/OddlyVoice 发布配置中的 Ed25519 公钥。轮换时与发布工作流同步更新。
+const OFFICIAL_UPDATE_KEYS: &str =
+    "0d3a74382da5f15087e768e63ae2009c20fa255731d7d063037294db75aef31e";
+
+// 自建发行版可完全替换信任列表，包括显式留空来禁用自动安装。
 const UPDATE_KEYS: &str = match option_env!("ODDLYVOICE_UPDATE_PUBLIC_KEYS") {
     Some(keys) => keys,
-    None => "",
+    None => OFFICIAL_UPDATE_KEYS,
 };
 
 fn update_platform() -> &'static str {
@@ -1115,6 +1120,17 @@ mod tests {
         };
         changed["platforms"][update_platform()] = manifest["platforms"][other].clone();
         assert!(verify_publisher(&parse(&changed), keys).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn official_key_verifies_published_windows_manifest() {
+        let info =
+            parse_release_payload(include_str!("../tests/fixtures/official-v0.1.11.json")).unwrap();
+        verify_publisher(&info, OFFICIAL_UPDATE_KEYS).unwrap();
+        if option_env!("ODDLYVOICE_UPDATE_PUBLIC_KEYS").is_none() {
+            verify_publisher(&info, UPDATE_KEYS).unwrap();
+        }
     }
 
     #[test]

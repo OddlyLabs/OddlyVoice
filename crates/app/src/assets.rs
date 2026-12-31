@@ -56,7 +56,7 @@ pub enum LogoVariant {
 
 impl LogoVariant {
     // resvg 不会播放 CSS 动画。沿用 SVG 中猫脸的倾角，只变换眼睛这一层。
-    fn svg(self, frame: BlinkFrame) -> Cow<'static, str> {
+    pub(crate) fn svg(self, frame: BlinkFrame) -> Cow<'static, str> {
         let source = match self {
             Self::FullLight => LOGO_MARK_LIGHT_SVG,
             Self::FullDark => LOGO_MARK_DARK_SVG,

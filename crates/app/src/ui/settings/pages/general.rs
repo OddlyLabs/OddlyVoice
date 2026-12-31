@@ -1,4 +1,4 @@
-use super::{section, setting, title};
+use super::{section, setting, settings_group, title};
 use crate::settings::PunctuationMode;
 use crate::ui::settings::*;
 use oddly_platform as pf;
@@ -63,42 +63,47 @@ impl SettingsView {
                         "部分密钥无法在此 Windows 账户解密，已保留原密文。请重新填写相应密钥。",
                     ))
                 })
-                .child(setting(
+                .child(settings_group(
                     ui,
-                    "外观与主题",
-                    format!(
-                        "{} · {} · 缩放 {}% · 字号 {}px（{}）",
-                        s.theme_family.label(),
-                        theme_mode,
-                        s.ui_scale,
-                        s.font_size,
-                        crate::fonts::font_display_name(&s.font_family)
-                    ),
-                    ui.button("open-appearance", Variant::Outline, Size::Medium)
-                        .child("自定义主题")
-                        .child(icon("chevron-right").size(ui.s(14.)))
-                        .on_click(cx.listener(|v, _, _, cx| v.go(Appearance, cx))),
-                ))
-                .child(setting(
-                    ui,
-                    "开机自启",
-                    startup_hint.to_string(),
-                    ui.switch(
-                        "开机自启",
-                        "开机自启",
-                        SwitchSize::Medium,
-                        hub.autostart_status == Ok(true),
-                    )
-                    .on_change(move |checked, _, _, cx| {
-                        state.update(cx, |hub, cx| hub.change_autostart(checked, cx))
-                    }),
-                ))
-                .child(self.switch(
-                    ui,
-                    "自启动后隐藏窗口",
-                    "开机自启时静默驻留系统托盘，不自动弹出主窗口。",
-                    s.autostart_hidden,
-                    |s, on| s.autostart_hidden = on,
+                    [
+                        setting(
+                            ui,
+                            "外观与主题",
+                            format!(
+                                "{} · {} · 缩放 {}% · 字号 {}px（{}）",
+                                s.theme_family.label(),
+                                theme_mode,
+                                s.ui_scale,
+                                s.font_size,
+                                crate::fonts::font_display_name(&s.font_family)
+                            ),
+                            ui.button("open-appearance", Variant::Outline, Size::Medium)
+                                .child("自定义主题")
+                                .child(icon("chevron-right").size(ui.s(14.)))
+                                .on_click(cx.listener(|v, _, _, cx| v.go(Appearance, cx))),
+                        ),
+                        setting(
+                            ui,
+                            "开机自启",
+                            startup_hint.to_string(),
+                            ui.switch(
+                                "开机自启",
+                                "开机自启",
+                                SwitchSize::Medium,
+                                hub.autostart_status == Ok(true),
+                            )
+                            .on_change(move |checked, _, _, cx| {
+                                state.update(cx, |hub, cx| hub.change_autostart(checked, cx))
+                            }),
+                        ),
+                        self.switch(
+                            ui,
+                            "自启动后隐藏窗口",
+                            "开机自启时静默驻留系统托盘，不自动弹出主窗口。",
+                            s.autostart_hidden,
+                            |s, on| s.autostart_hidden = on,
+                        ),
+                    ],
                 ));
 
         if hub.shortcuts_status.supported {
@@ -136,68 +141,77 @@ impl SettingsView {
             let start_menu_state = self.hub.clone();
             body = body
                 .child(section(ui, "桌面与开始菜单"))
-                .child(setting(
+                .child(settings_group(
                     ui,
-                    "桌面快捷方式",
-                    desktop_hint.to_string(),
-                    ui.switch(
-                        "桌面快捷方式",
-                        "桌面快捷方式",
-                        SwitchSize::Medium,
-                        desktop_active,
-                    )
-                    .on_change(move |checked, _, _, cx| {
-                        desktop_state.update(cx, |hub, cx| hub.change_desktop_shortcut(checked, cx))
-                    }),
-                ))
-                .child(setting(
-                    ui,
-                    "开始菜单入口",
-                    start_menu_hint.to_string(),
-                    row()
-                        .gap(ui.s(8.))
-                        .items_center()
-                        .child(
-                            ui.button("pin-start-menu", Variant::Outline, Size::Small)
-                                .h(ui.ctrl_h(28., 13.))
-                                .rounded(ui.s(8.))
-                                .child("固定到开始菜单")
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.hub.update(cx, |h, cx| h.pin_to_start_menu(cx))
-                                })),
-                        )
-                        .child(
+                    [
+                        setting(
+                            ui,
+                            "桌面快捷方式",
+                            desktop_hint.to_string(),
                             ui.switch(
-                                "开始菜单入口",
-                                "开始菜单入口",
+                                "桌面快捷方式",
+                                "桌面快捷方式",
                                 SwitchSize::Medium,
-                                start_menu_active,
+                                desktop_active,
                             )
                             .on_change(move |checked, _, _, cx| {
-                                start_menu_state.update(cx, |hub, cx| {
-                                    hub.change_start_menu_shortcut(checked, cx)
-                                })
+                                desktop_state
+                                    .update(cx, |hub, cx| hub.change_desktop_shortcut(checked, cx))
                             }),
                         ),
+                        setting(
+                            ui,
+                            "开始菜单入口",
+                            start_menu_hint.to_string(),
+                            row()
+                                .gap(ui.s(8.))
+                                .items_center()
+                                .child(
+                                    ui.button("pin-start-menu", Variant::Outline, Size::Small)
+                                        .h(ui.ctrl_h(28., 13.))
+                                        .rounded(ui.s(8.))
+                                        .child("固定到开始菜单")
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.hub.update(cx, |h, cx| h.pin_to_start_menu(cx))
+                                        })),
+                                )
+                                .child(
+                                    ui.switch(
+                                        "开始菜单入口",
+                                        "开始菜单入口",
+                                        SwitchSize::Medium,
+                                        start_menu_active,
+                                    )
+                                    .on_change(
+                                        move |checked, _, _, cx| {
+                                            start_menu_state.update(cx, |hub, cx| {
+                                                hub.change_start_menu_shortcut(checked, cx)
+                                            })
+                                        },
+                                    ),
+                                ),
+                        ),
+                    ],
                 ));
         }
 
         body.child(section(ui, "输入行为"))
-            .child(self.switch(
+            .child(settings_group(ui, [
+            self.switch(
                 ui,
                 "边说边输入",
                 "实时写入开始听写时的输入框。焦点变化后停止输入，完整文字保留在历史或草稿中。",
                 s.streaming,
                 |s, on| s.streaming = on,
-            ))
-            .child(self.switch(
+            ),
+            self.switch(
                 ui,
                 "显示实时转写",
                 "在录音浮窗中显示识别到的文字。",
                 s.live_text,
                 |s, on| s.live_text = on,
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "标点符号",
                 "智能标点会根据光标附近的文字调整听写末尾。句尾或无法读取上下文时保留原样。",
@@ -216,16 +230,18 @@ impl SettingsView {
                     .collect(),
                     Settings::set_punctuation_mode,
                 ),
-            ))
-            .child(self.switch(
+            ),
+            self.switch(
                 ui,
                 "强制粘贴",
                 "即使没有检测到输入框，仍向前台应用发送粘贴指令。",
                 s.force_paste_without_target,
                 |s, on| s.force_paste_without_target = on,
-            ))
+            ),
+            ]))
             .child(section(ui, "运行与关于"))
-            .child(setting(
+            .child(settings_group(ui, [
+            setting(
                 ui,
                 "快捷键监听",
                 "关闭主窗口后可通过托盘重新打开。",
@@ -238,8 +254,8 @@ impl SettingsView {
                     .on_click(
                         cx.listener(|v, _, _, cx| v.hub.update(cx, |h, cx| h.toggle_pause(cx))),
                     ),
-            ))
-            .child(setting(
+            ),
+            setting(
                 ui,
                 "关于与更新",
                 format!(
@@ -250,6 +266,7 @@ impl SettingsView {
                     .child("关于与更新")
                     .child(icon("chevron-right").size(ui.s(14.)))
                     .on_click(cx.listener(|v, _, _, cx| v.go(About, cx))),
-            ))
+            ),
+            ]))
     }
 }

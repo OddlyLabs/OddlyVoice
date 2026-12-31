@@ -1,4 +1,4 @@
-use super::{note, setting, title};
+use super::{note, setting, settings_divider, settings_group, title};
 use crate::ui::settings::*;
 use oddly_core::plugin::TransportSpec;
 
@@ -59,25 +59,28 @@ impl SettingsView {
         } else {
             "至少需要 2 个已配置的插件。".into()
         };
-        let body = body.child(setting(
+        let body = body.child(settings_group(
             ui,
-            "多渠道识别",
-            mode_hint,
-            ui.switch_with_state(
-                "channels-multi",
+            [setting(
+                ui,
                 "多渠道识别",
-                SwitchSize::Medium,
-                multi,
-                !multi && ready_count < 2,
-            )
-            .on_change({
-                let owner = cx.weak_entity();
-                move |on, _, _, cx| {
-                    let _ = owner.update(cx, |v, cx| v.set_multi_channel(on, cx));
-                }
-            }),
+                mode_hint,
+                ui.switch_with_state(
+                    "channels-multi",
+                    "多渠道识别",
+                    SwitchSize::Medium,
+                    multi,
+                    !multi && ready_count < 2,
+                )
+                .on_change({
+                    let owner = cx.weak_entity();
+                    move |on, _, _, cx| {
+                        let _ = owner.update(cx, |v, cx| v.set_multi_channel(on, cx));
+                    }
+                }),
+            )],
         ));
-        let mut list = ui.card().id("installed-plugin-list");
+        let mut items = Vec::with_capacity(plugins.len());
         for (p, unavailable) in plugins {
             let pid = &p.manifest.id;
             let selected = if multi {
@@ -230,19 +233,21 @@ impl SettingsView {
                 })
                 .child(render_provider_icon(ui, &p.manifest.icon_key(), 28.))
                 .child(name_and_status);
+            let line = row()
+                .min_h(ui.ctrl_h(44., 13.))
+                .gap(ui.s(12.))
+                .py(ui.s(14.));
             let line = if compact {
-                ui.table_row()
-                    .flex_col()
+                line.flex_col()
                     .items_stretch()
                     .gap(ui.s(6.))
                     .child(content)
                     .child(actions)
             } else {
-                ui.table_row()
-                    .child(content.flex_1().min_w_0())
+                line.child(content.flex_1().min_w_0())
                     .child(actions.flex_shrink_0())
             };
-            list = list.child(line.id(format!("plugin-row-{pid}")).py(ui.s(8.)).when(
+            let mut item = column().child(line.id(format!("plugin-row-{pid}")).when(
                 self.revealed_plugin.as_ref() == Some(pid),
                 |r| {
                     r.anchor_scroll(Some(self.plugin_row_anchor.clone()))
@@ -253,7 +258,7 @@ impl SettingsView {
                 let id = pid.clone();
                 let cancel_id = pid.clone();
                 let name = p.manifest.name.clone();
-                list = list.child(
+                item = item.child(settings_divider(ui, "uninstall-divider")).child(
                     column()
                         .id("uninstall-review")
                         .anchor_scroll(Some(self.uninstall_anchor.clone()))
@@ -295,23 +300,26 @@ impl SettingsView {
                 );
             }
             if editing_here {
-                list = list.child(
-                    column()
-                        .id("plugin-config-drawer")
-                        .anchor_scroll(Some(self.editing_anchor.clone()))
-                        .child(self.plugin_config_drawer(
-                            ui,
-                            hub,
-                            p,
-                            unavailable.as_deref(),
-                            compact,
-                            cx,
-                        )),
-                );
+                item = item
+                    .child(settings_divider(ui, "plugin-config-divider"))
+                    .child(
+                        column()
+                            .id("plugin-config-drawer")
+                            .anchor_scroll(Some(self.editing_anchor.clone()))
+                            .child(self.plugin_config_drawer(
+                                ui,
+                                hub,
+                                p,
+                                unavailable.as_deref(),
+                                compact,
+                                cx,
+                            )),
+                    );
             }
+            items.push(item);
         }
 
-        body.child(list)
+        body.child(settings_group(ui, items).id("installed-plugin-list"))
     }
 
     pub(in crate::ui::settings) fn batch_uninstall_controls(
@@ -409,14 +417,10 @@ impl SettingsView {
     ) -> Div {
         let drawer_e = self.drawer_ease(cx.reduce_motion());
         let mut box_col = column()
-            .px(ui.s(16.))
             .pt(px(f32::from(ui.s(14.)) + (1.0 - drawer_e) * 5.0))
             .pb(ui.s(14.))
             .gap(ui.s(10.))
-            .opacity(0.35 + 0.65 * drawer_e)
-            .bg(ui.role("bg-elevated"))
-            .border_b_1()
-            .border_color(ui.role("border-quaternary"));
+            .opacity(0.35 + 0.65 * drawer_e);
 
         let is_system_speech = matches!(p.manifest.transport, TransportSpec::SystemSpeech { .. });
         if p.manifest.transport.requires_local_exec() && !p.approved_local_exec {

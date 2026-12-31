@@ -1,4 +1,4 @@
-use super::pages::{error_banner, note, setting, title};
+use super::pages::{error_banner, note, setting, settings_group, title};
 use super::*;
 use gpui_kit::{
     Task,
@@ -19,6 +19,7 @@ pub(super) struct Fields {
     url: Entity<InputState>,
     key: Entity<InputState>,
     model: Entity<InputState>,
+    fallback_model: Entity<InputState>,
     model_picker: Entity<SelectState<ModelPicker>>,
     model_request: Option<Task<()>>,
     model_list: Option<Result<(), String>>,
@@ -46,6 +47,11 @@ impl Fields {
             url: field(&s.llm.base_url, "服务地址", false),
             key: field(&s.llm.api_key, "API Key", true),
             model: field(&s.llm.model, "模型名称", false),
+            fallback_model: field(
+                &s.llm.fallback_model,
+                "可选，主模型不存在时使用同一服务的备用模型",
+                false,
+            ),
             model_picker,
             model_request: None,
             model_list: None,
@@ -102,6 +108,7 @@ impl Fields {
         s.llm.base_url = value(&self.url);
         s.llm.api_key = value(&self.key);
         s.llm.model = value(&self.model);
+        s.llm.fallback_model = value(&self.fallback_model);
         s.llm.system_prompt = self.prompt.read(cx).value().to_string();
         s.jev.endpoint = value(&self.jev_url);
         s.jev.model = value(&self.jev_model);
@@ -117,6 +124,8 @@ impl Fields {
             .update(cx, |f, cx| f.set_value(s.llm.api_key.clone(), w, cx));
         self.model
             .update(cx, |f, cx| f.set_value(s.llm.model.clone(), w, cx));
+        self.fallback_model
+            .update(cx, |f, cx| f.set_value(s.llm.fallback_model.clone(), w, cx));
         self.prompt
             .update(cx, |f, cx| f.set_value(s.llm.system_prompt.clone(), w, cx));
         self.jev_key
@@ -301,18 +310,17 @@ impl SettingsView {
             .pt(ui.s(12.))
             .gap(ui.s(12.))
             .child(title(ui, "多渠道智能定稿"))
-            .child(
-                ui.card()
-                    .p(ui.s(16.))
-                    .gap(ui.s(12.))
-                    .child(self.switch(
+            .child(settings_group(
+                ui,
+                [
+                    self.switch(
                         ui,
                         "自动上屏",
                         hint,
                         s.auto_insert(),
                         Settings::set_auto_insert,
-                    ))
-                    .child(setting(
+                    ),
+                    setting(
                         ui,
                         "定稿方式",
                         match strategy {
@@ -336,16 +344,33 @@ impl SettingsView {
                                 s.llm.auto_insert = false;
                             }
                         }),
-                    )),
-            );
+                    ),
+                ],
+            ));
         if fusion {
-            let mut llm_card = ui
-                .card()
-                .p(ui.s(16.))
+            let wait = if s.llm.wait_for_all {
+                None
+            } else {
+                Some(s.llm.wait_sources)
+            };
+            let mut wait_choices = vec![(Some(0usize), "自动（过半）".to_owned())];
+            wait_choices.extend((2..=10).map(|n| (Some(n), format!("{n} 个来源"))));
+            wait_choices.push((None, "全部来源".to_owned()));
+            let wait_label = wait_choices
+                .iter()
+                .find(|(value, _)| *value == wait)
+                .map_or_else(|| "自动（过半）".to_owned(), |(_, label)| label.clone());
+            let mut llm_form = column()
+                .py(ui.s(14.))
                 .gap(ui.s(12.))
                 .child(field("llm-url", &fields.url, "服务地址"))
                 .child(field("llm-key", &fields.key, "API Key"))
                 .child(self.llm_model_field(ui, cx))
+                .child(field(
+                    "llm-fallback-model",
+                    &fields.fallback_model,
+                    "备用模型",
+                ))
                 .child(ui.textarea(&fields.prompt, "系统提示词").h(ui.s(76.)))
                 .child(
                     row()
@@ -391,7 +416,7 @@ impl SettingsView {
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 let preview = llm::preview_prompt(&self.form(cx).llm, Some(&candidates));
-                llm_card = llm_card.child(
+                llm_form = llm_form.child(
                     column()
                         .gap(ui.s(6.))
                         .p(ui.s(12.))
@@ -405,46 +430,78 @@ impl SettingsView {
                         .child(note(ui, preview.user)),
                 );
             }
-            llm_card = llm_card
-                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
-                .child(self.switch(
-                    ui,
-                    "跳过相似候选",
-                    "多路候选高度一致时直接采用，省去 LLM 耗时与 Token。",
-                    s.llm.skip_similar,
-                    |s, b| s.llm.skip_similar = b,
-                ));
-
-            return page.child(llm_card);
+            return page.child(settings_group(
+                ui,
+                [
+                    llm_form,
+                    setting(
+                        ui,
+                        "等待来源数",
+                        match wait {
+                            None => "等所有来源结束后再定稿。",
+                            Some(0) => {
+                                "过半来源返回有效结果后最多再等 120 毫秒，也可指定数量立即定稿。"
+                            }
+                            Some(_) => {
+                                "收到指定数量的有效结果就立即定稿。全部结束仍不足时，使用已有结果。"
+                            }
+                        },
+                        self.choose(
+                            ui,
+                            "llm-wait-sources",
+                            wait_label,
+                            wait,
+                            wait_choices,
+                            |s, value| {
+                                s.llm.wait_for_all = value.is_none();
+                                s.llm.wait_sources = value.unwrap_or_default();
+                            },
+                        ),
+                    ),
+                    self.switch(
+                        ui,
+                        "自动重试",
+                        "连接中断或服务暂时不可用时，在原超时内重试一次。已收到文字时可手动重试。",
+                        s.llm.auto_retry,
+                        |s, b| s.llm.auto_retry = b,
+                    ),
+                    self.switch(
+                        ui,
+                        "跳过相似候选",
+                        "多路候选高度一致时直接采用，省去 LLM 耗时与 Token。",
+                        s.llm.skip_similar,
+                        |s, b| s.llm.skip_similar = b,
+                    ),
+                ],
+            ));
         }
         if s.jev.mode == JevMode::Off {
             return page;
         }
-        let mut jev_card = ui.card().p(ui.s(16.)).gap(ui.s(12.));
+        let mut items = Vec::new();
+        let form = || column().py(ui.s(14.)).gap(ui.s(12.));
         if s.jev.mode == JevMode::Local {
-            jev_card = jev_card.child(note(
+            items.push(form().child(note(
                 ui,
                 "过半渠道一致时可提前定稿。等待结束后，至少三路结果才尝试合并。数字、否定词等关键内容有分歧时请你确认。",
-            ));
+            )));
         } else if s.jev.mode == JevMode::Official {
-            jev_card = jev_card
-                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
+            items.push(form()
                 .child(field("jev-url", &fields.jev_url, "服务地址"))
                 .child(field("jev-key", &fields.jev_key, "API Key"))
                 .child(field("jev-model", &fields.jev_model, "模型名称"))
                 .child(note(
                     ui,
                     "自动识别 /v1/systemone 与 /v1/decisions；指向本机开源服务（如 http://127.0.0.1:11434 或 http://127.0.0.1:3000）时无需填写 API Key。",
-                ));
+                )));
         } else if s.jev.mode == JevMode::Yce {
-            jev_card = jev_card
-                .child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")))
+            items.push(form()
                 .child(ui.textarea(&fields.jev_pool, "多节点配置池").h(ui.s(80.)))
                 .child(field("jev-model", &fields.jev_model, "默认模型"))
                 .child(note(
                     ui,
                     "每行按「别名|密钥|地址」填写，失败节点自动冷却 60 秒并故障转移；本机地址密钥可留空。",
-                ));
+                )));
         }
 
         if s.jev.mode == JevMode::Edit {
@@ -473,7 +530,7 @@ impl SettingsView {
                 (label, options)
             };
             let (label, options) = menu(0, "手动复制");
-            jev_card = jev_card.child(setting(
+            items.push(setting(
                 ui,
                 "优选插件",
                 "仅列出支持文字优选的插件。",
@@ -492,78 +549,77 @@ impl SettingsView {
                 ),
             ));
             if first.is_empty() {
-                jev_card = jev_card.child(note(ui, "录音结束后，点候选窗的「复制候选」，将原句和优选指令粘贴到支持文字编辑的输入法。应用不会自动发送或读取剪贴板。"));
+                items.push(form().child(note(ui, "录音结束后，点候选窗的「复制候选」，将原句和优选指令粘贴到支持文字编辑的输入法。应用不会自动发送或读取剪贴板。")));
             } else {
                 let (label, options) = menu(1, "不启用");
-                jev_card = jev_card
-                    .child(setting(
+                items.push(setting(
+                    ui,
+                    "第二个插件",
+                    "两路选择一致才会采纳。分歧或失败时，按本地推荐手选。",
+                    self.choose(
                         ui,
-                        "第二个插件",
-                        "两路选择一致才会采纳。分歧或失败时，按本地推荐手选。",
-                        self.choose(
-                            ui,
-                            "editor-second",
-                            label,
-                            second.clone(),
-                            options,
-                            |s, id| s.jev.editors[1] = id,
-                        ),
-                    ))
-                    .child(note(
-                        ui,
-                        "所选服务会收到所有渠道的有效原文，不含录音。原文完全相同时直接采纳。",
-                    ));
+                        "editor-second",
+                        label,
+                        second.clone(),
+                        options,
+                        |s, id| s.jev.editors[1] = id,
+                    ),
+                ));
+                let mut info = form().child(note(
+                    ui,
+                    "所选服务会收到所有渠道的有效原文，不含录音。原文完全相同时直接采纳。",
+                ));
                 for id in &s.jev.editors {
                     if let Some((_, url)) = id.split_once('|') {
-                        jev_card = jev_card.child(note(ui, format!("接收地址  {url}")));
+                        info = info.child(note(ui, format!("接收地址  {url}")));
                     }
                 }
                 if let Err(e) = s.text_editors(&hub.plugins) {
-                    jev_card = jev_card.child(error_banner(ui, e.to_string()));
+                    info = info.child(error_banner(ui, e.to_string()));
                 }
+                items.push(info);
             }
         } else if s.jev.mode != JevMode::Off {
             let wait_bucket: u64 = match s.jev.selection_wait_ms {
-                0..=1500 => 1000,
+                0..=750 => 500,
+                751..=1500 => 1000,
                 1501..=2250 => 2000,
                 2251..=3250 => 2500,
                 _ => 4000,
             };
             let conf_tier = confidence_tier(s.jev.min_confidence);
 
-            jev_card = jev_card.child(div().h(px(1.)).w_full().bg(ui.role("border-quaternary")));
             if s.jev.mode != JevMode::Local {
-                jev_card = jev_card
-                    .child(self.switch(
+                items.push(self.switch(
+                    ui,
+                    "高一致直出",
+                    "多路完全一致或高共识时 0ms 直接采纳，跳过模型耗时与费用。",
+                    s.jev.skip_similar,
+                    |s, b| s.jev.skip_similar = b,
+                ));
+                items.push(setting(
+                    ui,
+                    "触发阈值",
+                    "达到该比例的渠道定稿后立即进入优选，不必死等最慢渠道。",
+                    self.choose(
                         ui,
-                        "高一致直出",
-                        "多路完全一致或高共识时 0ms 直接采纳，跳过模型耗时与费用。",
-                        s.jev.skip_similar,
-                        |s, b| s.jev.skip_similar = b,
-                    ))
-                    .child(setting(
-                        ui,
-                        "触发阈值",
-                        "达到该比例的渠道定稿后立即进入优选，不必死等最慢渠道。",
-                        self.choose(
-                            ui,
-                            "jev-threshold",
-                            match s.jev.selection_threshold {
-                                SelectionThreshold::Half => "半数渠道",
-                                SelectionThreshold::TwoThirds => "三分之二（推荐）",
-                                SelectionThreshold::All => "全部渠道",
-                            },
-                            s.jev.selection_threshold,
-                            vec![
-                                (SelectionThreshold::Half, "半数渠道".into()),
-                                (SelectionThreshold::TwoThirds, "三分之二（推荐）".into()),
-                                (SelectionThreshold::All, "全部渠道".into()),
-                            ],
-                            |s, v| s.jev.selection_threshold = v,
-                        ),
-                    ));
+                        "jev-threshold",
+                        match s.jev.selection_threshold {
+                            SelectionThreshold::Half => "半数渠道",
+                            SelectionThreshold::TwoThirds => "三分之二（推荐）",
+                            SelectionThreshold::All => "全部渠道",
+                        },
+                        s.jev.selection_threshold,
+                        vec![
+                            (SelectionThreshold::Half, "半数渠道".into()),
+                            (SelectionThreshold::TwoThirds, "三分之二（推荐）".into()),
+                            (SelectionThreshold::All, "全部渠道".into()),
+                        ],
+                        |s, v| s.jev.selection_threshold = v,
+                    ),
+                ));
             }
-            jev_card = jev_card.child(setting(
+            items.push(setting(
                 ui,
                 "慢渠道等待上限",
                 "从首条结果开始计时。超时先展示候选，手选前仍可根据迟到的结果定稿。",
@@ -571,16 +627,18 @@ impl SettingsView {
                     ui,
                     "jev-wait-ms",
                     match wait_bucket {
-                        1000 => "1.0 秒",
+                        500 => "0.5 秒",
+                        1000 => "1.0 秒（推荐）",
                         2000 => "2.0 秒",
-                        2500 => "2.5 秒（推荐）",
+                        2500 => "2.5 秒",
                         _ => "4.0 秒",
                     },
                     wait_bucket,
                     vec![
-                        (1000u64, "1.0 秒".into()),
+                        (500u64, "0.5 秒".into()),
+                        (1000u64, "1.0 秒（推荐）".into()),
                         (2000u64, "2.0 秒".into()),
-                        (2500u64, "2.5 秒（推荐）".into()),
+                        (2500u64, "2.5 秒".into()),
                         (4000u64, "4.0 秒".into()),
                     ],
                     |s, v| s.jev.selection_wait_ms = v,
@@ -588,7 +646,7 @@ impl SettingsView {
             ));
 
             if s.jev.mode != JevMode::Local {
-                jev_card = jev_card.child(setting(
+                items.push(setting(
                     ui,
                     "低置信转手选",
                     "决策模型把握不足或主动弃权时暂停自动上屏，高亮推荐项待回车确认。",
@@ -625,21 +683,24 @@ impl SettingsView {
                         v.hub.update(cx, |h, cx| h.run_jev_test(cfg, cx));
                     })),
             );
-            jev_card = jev_card.child(
-                actions.child(div().flex_1()).child(
-                    ui.primary_button("save-jev", "保存配置")
-                        .on_click(cx.listener(|v, _, _, cx| v.save_form(cx))),
-                ),
+            items.push(
+                form()
+                    .child(
+                        actions.child(div().flex_1()).child(
+                            ui.primary_button("save-jev", "保存配置")
+                                .on_click(cx.listener(|v, _, _, cx| v.save_form(cx))),
+                        ),
+                    )
+                    .child(status(
+                        ui,
+                        &hub.jev_test,
+                        hub.anim_start.elapsed().as_secs_f32(),
+                        cx,
+                    )),
             );
-            jev_card = jev_card.child(status(
-                ui,
-                &hub.jev_test,
-                hub.anim_start.elapsed().as_secs_f32(),
-                cx,
-            ));
         }
 
-        page.child(jev_card)
+        page.child(settings_group(ui, items))
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) {

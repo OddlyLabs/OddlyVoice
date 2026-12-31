@@ -300,6 +300,7 @@ impl Controller {
             hover_anchor: pick.hover_anchor,
             hovered: pick.hovered_target,
             locked_pending: pick.choose_pending,
+            can_retry_llm: self.can_retry_llm(pick.session_id),
             hold_key_name: s.hold_name(),
             rows: pick.rows.clone(),
             sel: pick.sel,

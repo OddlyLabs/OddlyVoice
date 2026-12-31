@@ -8,6 +8,9 @@ use oddly_core::local_finalize::{self, Finalization};
 use oddly_core::selector::{self, Candidate as SelectorCandidate, SelectorConfig};
 use std::time::Duration;
 
+// 多数结果就绪后再收一小批相近时间返回的结果，迟到的单路不延长窗口。
+const FUSION_GRACE_MS: u64 = 120;
+
 impl Controller {
     pub(super) fn collect_pick_candidates(&self) -> Vec<CandidateInput> {
         let Session::Pick(pick) = &self.session else {
@@ -77,35 +80,44 @@ impl Controller {
         (final_indices, report)
     }
 
-    pub(super) fn maybe_schedule_jev_wait(&mut self) {
-        let llm_configured = self.settings().llm.is_configured();
-        let jev_active = self.settings().jev.is_active();
-        let wait_ms = self.settings().jev.selection_wait_ms.clamp(500, 5000);
-        if llm_configured || !jev_active || self.settings().jev.mode == JevMode::Edit {
-            return;
-        }
+    pub(super) fn maybe_schedule_post_wait(&mut self) {
+        let settings = &self.cached_settings;
         let generation = self.generation;
         let tx = self.tx.clone();
         let Session::Pick(pick) = &mut self.session else {
             return;
         };
-        if pick.jev_wait_scheduled
+        if pick.post_wait_scheduled
+            || self.recording
+            || pick.choose_pending
+            || !pick.any_pending()
             || pick.llm_started
             || pick.jev_started
             || pick.suppress_auto_post_process
         {
             return;
         }
-        let has_final = pick.rows.iter().any(|r| r.state == RowState::Final);
-        if !has_final {
+        let ready = pick.final_count();
+        let wait_ms = if settings.llm.is_configured() {
+            if settings.llm.wait_for_all
+                || settings.llm.wait_sources >= 2
+                || ready < 2
+                || ready <= pick.pending_count()
+            {
+                return;
+            }
+            FUSION_GRACE_MS
+        } else if ready > 0 && settings.jev.is_active() && settings.jev.mode != JevMode::Edit {
+            settings.jev.selection_wait_ms.clamp(500, 5000)
+        } else {
             return;
-        }
-        pick.jev_wait_scheduled = true;
+        };
+        pick.post_wait_scheduled = true;
         let post_gen = pick.post_process_gen;
         let wait = Duration::from_millis(wait_ms);
         pick.post_process_tasks.push(tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            let _ = tx.send(Msg::JevWaitExpired {
+            let _ = tx.send(Msg::PostWaitExpired {
                 generation,
                 post_gen,
             });
@@ -235,11 +247,15 @@ impl Controller {
         let jev_active = jev_cfg.is_active();
         let needed_threshold = jev_cfg.selection_threshold;
 
-        let (active_total, finished_all, final_indices, post_gen) = {
+        let (active_total, pending, final_indices, post_gen) = {
             let Session::Pick(pick) = &self.session else {
                 return;
             };
-            if pick.llm_started || pick.jev_started || pick.suppress_auto_post_process {
+            if pick.llm_started
+                || pick.jev_started
+                || pick.suppress_auto_post_process
+                || pick.choose_pending
+            {
                 return;
             }
             let active_total = pick
@@ -247,7 +263,7 @@ impl Controller {
                 .iter()
                 .filter(|r| r.state != RowState::Skip)
                 .count();
-            let finished_all = !pick.any_pending();
+            let pending = pick.pending_count();
             let final_indices: Vec<usize> = pick
                 .rows
                 .iter()
@@ -255,58 +271,35 @@ impl Controller {
                 .filter(|(_, r)| r.state == RowState::Final && !r.text.trim().is_empty())
                 .map(|(i, _)| i)
                 .collect();
-            (
-                active_total,
-                finished_all,
-                final_indices,
-                pick.post_process_gen,
-            )
+            (active_total, pending, final_indices, pick.post_process_gen)
         };
+        let finished_all = pending == 0;
 
-        // 优先使用 LLM 融合定稿（全部渠道结束后触发）
+        // 指定来源数时不再等待多数或额外计时。未凑齐时，全部结束后沿用原有兜底。
         if llm_configured {
-            if !finished_all {
+            let ready = if settings.llm.wait_sources >= 2 {
+                final_indices.len() >= settings.llm.wait_sources
+            } else {
+                force_now && final_indices.len() > pending
+            };
+            if !finished_all && (settings.llm.wait_for_all || !ready) {
                 return;
             }
             if final_indices.is_empty() {
                 if let Session::Pick(pick) = &mut self.session {
                     if let Some(f) = pick.finalized.as_mut() {
                         f.state = FinalizedState::Failed;
-                        f.note = "没有可用的渠道结果".into();
+                        f.text = "没有可用的渠道结果".into();
+                        f.note.clear();
                     }
                     pick.expanded = true;
                 }
                 self.sync_picking_hook();
                 return;
             }
-            let cands = self.collect_pick_candidates();
-            let cfg = settings.llm.clone();
-            let generation = self.generation;
-            let tx = self.tx.clone();
-            if let Session::Pick(pick) = &mut self.session {
-                pick.llm_started = true;
-                if let Some(f) = pick.finalized.as_mut() {
-                    f.state = FinalizedState::Busy;
-                    f.text.clear();
-                    f.note.clear();
-                }
-                pick.post_process_tasks.push(tokio::spawn(async move {
-                    let dtx = tx.clone();
-                    let res = llm::fuse(&cfg, &cands, move |delta| {
-                        let _ = dtx.send(Msg::LlmDelta {
-                            generation,
-                            post_gen,
-                            text: delta.to_string(),
-                        });
-                    })
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Msg::LlmDone {
-                        generation,
-                        post_gen,
-                        res,
-                    });
-                }));
+            self.start_llm();
+            if !finished_all {
+                self.emit_pick(None);
             }
             return;
         }
@@ -427,6 +420,64 @@ impl Controller {
         }
     }
 
+    pub(super) fn can_retry_llm(&self, session: u64) -> bool {
+        matches!(&self.session, Session::Pick(pick)
+            if pick.session_id == session && !self.recording && !pick.history_open
+                && !pick.choose_pending && !pick.suppress_auto_post_process && !pick.capture_lost
+                && matches!(&pick.finalized, Some(f) if f.state == FinalizedState::Failed)
+                && pick.final_count() >= 2 && self.settings().llm.is_configured())
+    }
+
+    pub(super) fn retry_llm(&mut self, session: u64) {
+        if !self.can_retry_llm(session) {
+            return;
+        }
+        let Session::Pick(pick) = &mut self.session else {
+            return;
+        };
+        pick.abort_post_process_tasks();
+        self.start_llm();
+        self.emit_pick(None);
+    }
+
+    fn start_llm(&mut self) {
+        let cands = self.collect_pick_candidates();
+        let mut cfg = self.settings().llm.clone();
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        let Session::Pick(pick) = &mut self.session else {
+            return;
+        };
+        let post_gen = pick.post_process_gen;
+        let pending = pick.pending_count();
+        // 不允许部分候选中的少数票因慢路未到而被判为高共识。
+        cfg.min_agree_channels = cfg.min_agree_channels.max((cands.len() + pending) / 2 + 1);
+        pick.llm_started = true;
+        pick.finalized = Some(FinalizedRow {
+            state: FinalizedState::Busy,
+            text: String::new(),
+            note: String::new(),
+            ms: None,
+            source_provider: None,
+        });
+        pick.post_process_tasks.push(tokio::spawn(async move {
+            let res = llm::fuse(&cfg, &cands, |delta| {
+                let _ = tx.send(Msg::LlmDelta {
+                    generation,
+                    post_gen,
+                    text: delta.to_string(),
+                });
+            })
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::LlmDone {
+                generation,
+                post_gen,
+                res,
+            });
+        }));
+    }
+
     fn start_selection(
         &mut self,
         post_gen: u64,
@@ -509,8 +560,8 @@ impl Controller {
                 Err(e) => {
                     pick.finalized = Some(FinalizedRow {
                         state: FinalizedState::Failed,
-                        text: format!("LLM 定稿失败：{e}"),
-                        note: e,
+                        text: e,
+                        note: String::new(),
                         ms: None,
                         source_provider: None,
                     });

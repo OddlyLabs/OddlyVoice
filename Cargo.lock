@@ -5744,6 +5744,7 @@ dependencies = [
  "gpui-kit",
  "hex",
  "image",
+ "jiff 0.2.46",
  "oddly-core",
  "oddly-platform",
  "qoder-design-gpui",

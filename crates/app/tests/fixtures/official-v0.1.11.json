@@ -1,0 +1,13 @@
+{
+  "version": "0.1.11",
+  "notes": "OddlyVoice v0.1.11 Windows update",
+  "pub_date": "2026-12-30T12:59:17Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/OddlyLabs/OddlyVoice/releases/download/v0.1.11/OddlyVoice-0.1.11-win-x64.exe",
+      "sha256": "13fe9dbbac11b16afb57a10b83af0c254aa943f9708793199e51a5a6570c604d",
+      "size": 42883072,
+      "signature": "ec086f879b1b3d8b2be2599f49a17e52ce17e0f3f86106c4a762ba3ed3611bd9879c9a725d4db94215ec3dabab0c38912f904c1b7f9f3fc414f848b8788ffe0c"
+    }
+  }
+}
